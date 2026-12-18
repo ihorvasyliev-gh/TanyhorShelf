@@ -41,8 +41,11 @@ export async function onRequestGet({ request, env }) {
       `Вся полка на сайте: ${site}`,
     ].join('\n\n'),
   });
+  await tg(env, 'setChatMenuButton', { menu_button: { type: 'commands' } });
   await tg(env, 'setMyCommands', {
     commands: [
+      { command: 'menu', description: '📋 Полка по категориям' },
+      { command: 'tickets', description: '🎫 Наши билеты' },
       { command: 'list', description: 'Последние записи (можно: /list книги)' },
       { command: 'help', description: 'Как пользоваться' },
       { command: 'id', description: 'Мой Telegram ID' },

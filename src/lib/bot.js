@@ -2,12 +2,15 @@
 import { tg, allowedUsers, esc, button, trimTo } from './telegram.js';
 import { searchTmdb, tmdbDetails, searchBooks, bookDetails, itemFromLink, fetchPage } from './sources.js';
 import {
-  recognizeImage, recognizeText, guessWithWebSearch, searchEvents, searchPlaces, downloadTelegramFile, downloadImage,
+  recognizeImage, recognizeText, guessWithWebSearch, searchEvents, searchPlaces, searchProducts,
+  downloadTelegramFile, downloadImage,
 } from './vision.js';
 import {
   TYPES, STATUSES, statusLabel, insertItem, getItem, updateItem, deleteItem, listItems,
   savePending, loadPending, cardText, cardKeyboard, shortLine, formatDate, eventLine,
+  parseMeta, ticketLine, updatePending, deletePending, findTicketQuestion, upcomingTickets,
 } from './items.js';
+import { parseTicketDate, looksLikeDate } from './dates.js';
 
 const URL_RE = /https?:\/\/[^\s<>"]+/i;
 
@@ -54,12 +57,20 @@ const HELP = [
   '<b>Управление</b>',
   '• Под каждой карточкой кнопки: статус, тип, удаление.',
   '• Ответьте на карточку текстом, и это станет заметкой. Ответ числом от 1 до 10 ставит оценку, «-» стирает заметку.',
+  '• Нажали «Есть билеты» у события? Я спрошу дату и время, а на сайте появится кнопка «В календарь».',
+  '',
+  '<b>Меню</b>',
+  '• /menu — полка по категориям, кнопками.',
+  '• /tickets — наши билеты, ближайшие сверху.',
   '• /list — последние записи, /list книги — только книги.',
 ].join('\n');
 
+const MENU_TYPES = ['movie', 'series', 'book', 'game', 'purchase', 'event', 'place', 'anime', 'other'];
+const PAGE = 8;
+
 /** Точка входа для одного апдейта Telegram. */
 export async function handleUpdate(update, env, siteUrl) {
-  const ctx = { env, db: env.DB, siteUrl, users: allowedUsers(env) };
+  const ctx = { env, db: env.DB, siteUrl, users: allowedUsers(env), later: [] };
   try {
     if (update.callback_query) return await onCallback(update.callback_query, ctx);
     const msg = update.message;
@@ -68,7 +79,16 @@ export async function handleUpdate(update, env, siteUrl) {
     console.log(`update failed: ${err && err.stack || err}`);
     const chatId = update.message?.chat?.id || update.callback_query?.message?.chat?.id;
     if (chatId) await say(ctx, chatId, 'Что-то пошло не так, попробуйте ещё раз.');
+  } finally {
+    await Promise.allSettled(ctx.later);
   }
+}
+
+/** Мгновенный знак «увидел»: реакция 👀 на сообщение, пока бот думает. */
+function ack(ctx, msg) {
+  ctx.later.push(tg(ctx.env, 'setMessageReaction', {
+    chat_id: msg.chat.id, message_id: msg.message_id, reaction: [{ type: 'emoji', emoji: '👀' }],
+  }).catch(() => null));
 }
 
 function userOf(from, ctx) {
@@ -98,7 +118,9 @@ async function onMessage(msg, ctx) {
       `Это закрытая полка.\nВаш Telegram ID: <code>${msg.from?.id}</code>\nПопросите владельца добавить его в список.`);
   }
 
-  if (/^\/(start|help)\b/i.test(text) || /^(помощь|help)$/i.test(text)) return say(ctx, chatId, HELP);
+  if (/^\/(start|menu)\b/i.test(text) || /^(меню|menu)$/i.test(text)) return sendMenu(ctx, chatId);
+  if (/^\/help\b/i.test(text) || /^(помощь|help)$/i.test(text)) return say(ctx, chatId, HELP, { reply_markup: { inline_keyboard: [[button('📋 Меню', 'mn:home')]] } });
+  if (/^\/tickets\b/i.test(text) || /^билеты$/i.test(text)) return sendTickets(ctx, chatId);
   if (/^\/id\b/i.test(text)) return say(ctx, chatId, `Ваш Telegram ID: <code>${user.id}</code>`);
 
   const listCmd = text.match(/^(?:\/list(?:@\w+)?|список)\s*(.*)$/i);
@@ -113,6 +135,25 @@ async function onMessage(msg, ctx) {
   // Ответ на карточку: заметка или оценка.
   const repliedId = itemIdFromMarkup(msg.reply_to_message?.reply_markup);
   if (repliedId && text) return onReplyToCard(ctx, chatId, repliedId, text);
+
+  // Ответ на вопрос «на какую дату билеты?».
+  if (text && !text.startsWith('/')) {
+    const q = await findTicketQuestion(ctx.db, chatId);
+    if (q) {
+      const item = await getItem(ctx.db, q.ticket);
+      const when = item && parseTicketDate(text, parseMeta(item.meta));
+      if (when) {
+        await deletePending(ctx.db, q.id);
+        if (q.msgId) await tg(ctx.env, 'deleteMessage', { chat_id: chatId, message_id: q.msgId });
+        return saveTicket(ctx, chatId, item, when);
+      }
+      if (item && looksLikeDate(text)) {
+        return say(ctx, chatId, 'Не понял дату 🤔 Напишите, например: <i>25.07 19:30</i> или <i>25 июля в 19:00</i>.');
+      }
+    }
+  }
+
+  if (text && !text.startsWith('/') || msg.photo || msg.document) ack(ctx, msg);
 
   const image = msg.photo?.length
     ? msg.photo[msg.photo.length - 1].file_id
@@ -292,6 +333,7 @@ async function webSearchFromPending(ctx, chatId, pending, message) {
       chat_id: chatId, message_id: msgId, text: '🔎 Ищу в интернете, это может занять до минуты…',
     });
   }
+  if (web.mode === 'products') return productSearchFromPending(ctx, chatId, pending, msgId);
   let image = null;
   if (web.fileId) image = await downloadTelegramFile(ctx.env, web.fileId);
   else if (web.imageUrl) image = await downloadImage(web.imageUrl);
@@ -300,6 +342,47 @@ async function webSearchFromPending(ctx, chatId, pending, message) {
     return finishStatus(ctx, chatId, msgId, 'В интернете тоже не нашёл. Попробуйте описать по-другому или напишите название.');
   }
   return offerGuess(ctx, chatId, seen, { statusId: msgId, url: pending.url, fromWeb: true });
+}
+
+/** Ссылка на поиск в магазине, если модель узнала магазин (пока только Amazon). */
+function storeSearchUrl(store, title) {
+  if (!store || !/^[a-z0-9.-]+\.[a-z]{2,}$/.test(store) || !/(^|\.)amazon\./.test(store)) return null;
+  return `https://www.${store.replace(/^www\./, '')}/s?k=${encodeURIComponent(title)}`;
+}
+
+/** Товар со скриншота: цена со скрина, ссылку можно поискать кнопкой. */
+function offerPurchase(ctx, chatId, seen, { statusId = null, url = null } = {}) {
+  const extra = { price: seen.price || null, store: seen.store || null };
+  const details = [seen.price, seen.store].filter(Boolean).map(esc).join(' · ');
+  const intro = `Похоже, это <b>${esc(seen.title)}</b>${details ? ` (${details})` : ''}. Добавить на полку?`;
+  return offerCandidates(ctx, chatId, {
+    query: seen.title, forced: 'purchase', candidates: [], intro, editMessageId: statusId, extra,
+    url: url || storeSearchUrl(seen.store, seen.title),
+    web: url ? null : { mode: 'products', text: [seen.title, seen.store].filter(Boolean).join(' ') },
+  });
+}
+
+/** Похожи ли названия: есть общее слово от 4 букв. */
+function sameProduct(a, b) {
+  const words = (s) => new Set(String(s || '').toLowerCase().split(/[^\p{L}\p{N}]+/u).filter((w) => w.length >= 4));
+  const wb = words(b);
+  return [...words(a)].some((w) => wb.has(w));
+}
+
+/** Кнопка «найти ссылку на товар»: Claude ищет страницы магазинов. */
+async function productSearchFromPending(ctx, chatId, pending, msgId) {
+  const res = await searchProducts(ctx.env, pending.web.text);
+  const found = res.results || [];
+  const candidates = found.map((r) => ({
+    kind: 'product', type: 'purchase', title: r.title, data: r,
+    label: `🛍️ ${[r.store, r.price].filter(Boolean).join(' · ') || trimTo(r.title, 40)}`,
+  }));
+  const intro = candidates.length
+    ? `Нашёл, где купить:\n\n${found.map((r, i) => `${i + 1}. <b>${esc(trimTo(r.title, 90))}</b>${[r.store, r.price].filter(Boolean).length ? ` — ${esc([r.store, r.price].filter(Boolean).join(' · '))}` : ''}`).join('\n')}\n\nКакую ссылку прикрепить?`
+    : `Не нашёл ссылок на «${esc(trimTo(pending.query, 80))}». Добавить без ссылки?`;
+  return offerCandidates(ctx, chatId, {
+    query: pending.query, forced: 'purchase', candidates, intro, url: pending.url, extra: pending.extra, editMessageId: msgId,
+  });
 }
 
 /** Одна догадка модели → совпадения в базах; ближайшие по году сверху. */
@@ -347,10 +430,10 @@ async function findCandidates(ctx, query, forced) {
 
 /** Показать варианты кнопками (или обновить сообщение editMessageId). */
 async function offerCandidates(ctx, chatId, {
-  query, forced, candidates, intro, url = null, editMessageId = null, web = null, noRaw = false,
+  query, forced, candidates, intro, url = null, editMessageId = null, web = null, noRaw = false, extra = null,
 }) {
   if (web && !ctx.env.ANTHROPIC_API_KEY) web = null;
-  const pid = await savePending(ctx.db, chatId, { query, forced, candidates, url, web });
+  const pid = await savePending(ctx.db, chatId, { query, forced, candidates, url, web, extra });
   const rows = candidates.map((c, i) => {
     const icon = (TYPES[c.type] || TYPES.other).icon;
     const extra = [c.year, c.author].filter(Boolean).join(', ');
@@ -358,7 +441,10 @@ async function offerCandidates(ctx, chatId, {
     return [button(trimTo(text, 60), `pk:${pid}:${i}`)];
   });
   // Поиск в интернете дороже (несколько центов), поэтому только по кнопке.
-  if (web) rows.push([button('🔎 Нет нужного — поискать в интернете', `pk:${pid}:web`)]);
+  if (web) {
+    const label = web.mode === 'products' ? '🔎 Найти ссылку на товар' : '🔎 Нет нужного — поискать в интернете';
+    rows.push([button(label, `pk:${pid}:web`)]);
+  }
   const rawType = TYPES[forced] || TYPES.other;
   if (!noRaw) rows.push([button(`✍️ Добавить как есть (${rawType.one.toLowerCase()})`, `pk:${pid}:raw`)]);
   rows.push([button('Отмена', `pk:${pid}:x`)]);
@@ -438,6 +524,7 @@ async function offerGuess(ctx, chatId, seen, { statusId = null, url = null, web 
   if (top === 'event' || top === 'place') {
     return liveSearchAndOffer(ctx, chatId, top, [seen.title, seen.visible_text].filter(Boolean).join('. '), { statusId, url });
   }
+  if (top === 'purchase') return offerPurchase(ctx, chatId, seen, { statusId, url });
   const guesses = (seen.candidates?.length ? seen.candidates : [{ type: seen.type, title: seen.title, year: seen.year, author: seen.author }])
     .filter((g) => g.title && g.type !== 'event' && g.type !== 'place');
 
@@ -487,6 +574,138 @@ async function sendList(ctx, chatId, arg) {
   const lines = items.map((it) => `${esc(shortLine(it))} — ${statusLabel(it.type, it.status).toLowerCase()}  /i_${it.id}`);
   const footer = ctx.siteUrl ? `\n\n<a href="${esc(ctx.siteUrl)}">Вся полка на сайте</a>` : '';
   return say(ctx, chatId, lines.join('\n') + footer);
+}
+
+// ---------- меню ----------
+
+function menuKeyboard(ctx) {
+  const rows = [];
+  for (let i = 0; i < MENU_TYPES.length; i += 3) {
+    rows.push(MENU_TYPES.slice(i, i + 3).map((t) => button(`${TYPES[t].icon} ${MENU_LABELS[t]}`, `mn:l:${t}:0`)));
+  }
+  rows.push([button('📋 Всё подряд', 'mn:l:all:0'), button('🎫 Наши билеты', 'mn:t')]);
+  const last = [button('❓ Как пользоваться', 'mn:h')];
+  if (ctx.siteUrl) last.unshift({ text: '🌐 Открыть сайт', url: ctx.siteUrl });
+  rows.push(last);
+  return { inline_keyboard: rows };
+}
+
+const MENU_LABELS = {
+  movie: 'Фильмы', series: 'Сериалы', anime: 'Аниме', book: 'Книги', game: 'Игры',
+  purchase: 'Покупки', event: 'События', place: 'Места', other: 'Другое',
+};
+
+const MENU_TEXT = '<b>📚 Полка</b>\n\nЧтобы добавить, просто пришлите название, описание, скриншот или ссылку.\nА здесь можно посмотреть, что уже лежит на полке:';
+
+function sendMenu(ctx, chatId) {
+  return say(ctx, chatId, MENU_TEXT, { reply_markup: menuKeyboard(ctx) });
+}
+
+/** Показать экран меню: новым сообщением или вместо старого. */
+function showScreen(ctx, message, html, keyboard) {
+  if (message && !message.photo) {
+    return tg(ctx.env, 'editMessageText', {
+      chat_id: message.chat.id, message_id: message.message_id, text: html, parse_mode: 'HTML',
+      link_preview_options: { is_disabled: true }, reply_markup: keyboard,
+    });
+  }
+  return say(ctx, message.chat.id, html, { reply_markup: keyboard });
+}
+
+/** Список одной категории кнопками, по PAGE штук. */
+async function listScreen(ctx, type, page) {
+  const items = await listItems(ctx.db, { type: type === 'all' ? null : type, limit: PAGE + 1, offset: page * PAGE });
+  const more = items.length > PAGE;
+  const shown = items.slice(0, PAGE);
+  const title = type === 'all' ? '📋 Всё подряд' : `${TYPES[type].icon} ${MENU_LABELS[type]}`;
+  const rows = shown.map((it) => {
+    const mark = it.status === 'done' ? '✅' : it.status === 'in_progress' ? '▶️' : '•';
+    return [button(trimTo(`${mark} ${shortLine(it)}`, 60), `op:${it.id}`)];
+  });
+  const nav = [];
+  if (page > 0) nav.push(button('‹ Назад', `mn:l:${type}:${page - 1}`));
+  if (more) nav.push(button('Дальше ›', `mn:l:${type}:${page + 1}`));
+  if (nav.length) rows.push(nav);
+  rows.push([button('← Меню', 'mn:home')]);
+  const text = shown.length
+    ? `<b>${title}</b>${page ? ` · стр. ${page + 1}` : ''}\n\n• хочу   ▶️ в процессе   ✅ готово\nНажмите, чтобы открыть карточку.`
+    : `<b>${title}</b>\n\nПока пусто. Пришлите название, и я добавлю.`;
+  return { text, keyboard: { inline_keyboard: rows } };
+}
+
+async function ticketsScreen(ctx) {
+  const items = await upcomingTickets(ctx.db);
+  const rows = items.map((it) => {
+    const m = parseMeta(it.meta);
+    return [button(trimTo(`🎫 ${formatDate(m.ticket_date, false)}${m.ticket_time ? ` ${m.ticket_time}` : ''} · ${it.title}`, 60), `op:${it.id}`)];
+  });
+  rows.push([button('← Меню', 'mn:home')]);
+  const text = items.length
+    ? '<b>🎫 Наши билеты</b>\n\nБлижайшие сверху. Нажмите, чтобы открыть карточку и добавить в календарь.'
+    : '<b>🎫 Наши билеты</b>\n\nПока нет билетов с датой. Нажмите «Есть билеты» у события, и я спрошу дату.';
+  return { text, keyboard: { inline_keyboard: rows } };
+}
+
+async function sendTickets(ctx, chatId) {
+  const { text, keyboard } = await ticketsScreen(ctx);
+  return say(ctx, chatId, text, { reply_markup: keyboard });
+}
+
+async function onMenu(ctx, message, a, b, c) {
+  if (a === 'home') return showScreen(ctx, message, MENU_TEXT, menuKeyboard(ctx));
+  if (a === 'h') return showScreen(ctx, message, HELP, { inline_keyboard: [[button('← Меню', 'mn:home')]] });
+  if (a === 't') {
+    const { text, keyboard } = await ticketsScreen(ctx);
+    return showScreen(ctx, message, text, keyboard);
+  }
+  if (a === 'l' && (b === 'all' || TYPES[b])) {
+    const { text, keyboard } = await listScreen(ctx, b, Math.max(0, Number(c) || 0));
+    return showScreen(ctx, message, text, keyboard);
+  }
+  return null;
+}
+
+// ---------- билеты ----------
+
+/** Спросить дату и время билетов; ответ ловится следующим сообщением в чате. */
+async function askTicketDate(ctx, chatId, item) {
+  const m = parseMeta(item.meta);
+  const pid = await savePending(ctx.db, chatId, { ticket: item.id });
+  const rows = [];
+  const oneDay = m.date && (!m.end_date || m.end_date === m.date);
+  if (oneDay) rows.push([button(`📅 ${formatDate(m.date)}${m.time ? `, ${m.time}` : ''}`, `tq:${pid}:d`)]);
+  rows.push([button('Пропустить', `tq:${pid}:x`)]);
+  const range = eventLine(m);
+  const text = [
+    `🎟 На какую дату и время билеты на <b>${esc(item.title)}</b>?`,
+    range ? `<i>${esc(range)}</i>` : '',
+    '',
+    oneDay ? 'Нажмите на дату ниже или напишите время, например <i>19:30</i>.' : 'Напишите, например: <i>25.07 19:30</i> или <i>25 июля в 19:00</i>.',
+  ].filter((l, i) => l || i === 2).join('\n');
+  const res = await say(ctx, chatId, text, { reply_markup: { inline_keyboard: rows } });
+  if (res?.result?.message_id) await updatePending(ctx.db, pid, { ticket: item.id, msgId: res.result.message_id });
+  return res;
+}
+
+async function saveTicket(ctx, chatId, item, { date, time }) {
+  const meta = { ...parseMeta(item.meta), ticket_date: date, ticket_time: time || null };
+  const fields = { meta: JSON.stringify(meta) };
+  if (item.status === 'want') fields.status = 'in_progress';
+  const updated = await updateItem(ctx.db, item.id, fields);
+  return sendCard(ctx, chatId, updated, { header: `🎫 Записал: билеты на ${esc(ticketLine(meta))}. Кнопка «в календарь» в карточке и на сайте.` });
+}
+
+async function onTicketChoice(ctx, message, pid, choice) {
+  const chatId = message.chat.id;
+  const pending = await loadPending(ctx.db, pid);
+  await tg(ctx.env, 'deleteMessage', { chat_id: chatId, message_id: message.message_id });
+  if (!pending?.ticket) return null;
+  await deletePending(ctx.db, pid);
+  if (choice !== 'd') return null;
+  const item = await getItem(ctx.db, pending.ticket);
+  if (!item) return say(ctx, chatId, 'Эта запись уже удалена.');
+  const m = parseMeta(item.meta);
+  return saveTicket(ctx, chatId, item, { date: m.date, time: /^\d{1,2}:\d{2}$/.test(m.time || '') ? m.time.padStart(5, '0') : null });
 }
 
 async function onReplyToCard(ctx, chatId, itemId, text) {
@@ -542,7 +761,7 @@ async function editCard(ctx, message, item, mode = 'main', header) {
 function itemIdFromMarkup(markup) {
   for (const row of markup?.inline_keyboard || []) {
     for (const b of row) {
-      const m = String(b.callback_data || '').match(/^(?:st|tm|dl|ty|v|dy):(\d+)/);
+      const m = String(b.callback_data || '').match(/^(?:st|tm|dl|ty|v|dy|tk):(\d+)/);
       if (m) return Number(m[1]);
     }
   }
@@ -557,11 +776,19 @@ async function onCallback(cq, ctx) {
   if (!user) return answer('Нет доступа');
 
   const message = cq.message;
-  const [action, a, b] = String(cq.data || '').split(':');
+  const [action, a, b, c] = String(cq.data || '').split(':');
 
   if (action === 'pk') {
     await answer();
     return pick(ctx, { chatId: message.chat.id, pid: Number(a), choice: b, message, user });
+  }
+  if (action === 'mn') {
+    await answer();
+    return onMenu(ctx, message, a, b, c);
+  }
+  if (action === 'tq') {
+    await answer(b === 'd' ? 'Записываю' : undefined);
+    return onTicketChoice(ctx, message, Number(a), b);
   }
 
   const id = Number(a);
@@ -574,10 +801,18 @@ async function onCallback(cq, ctx) {
   switch (action) {
     case 'st': {
       if (!STATUSES.includes(b) || item.status === b) return answer();
+      await answer(statusLabel(item.type, b));
       const updated = await updateItem(ctx.db, id, { status: b });
-      await answer(statusLabel(updated.type, b));
-      return editCard(ctx, message, updated);
+      await editCard(ctx, message, updated);
+      if (b === 'in_progress' && updated.type === 'event') return askTicketDate(ctx, message.chat.id, updated);
+      return null;
     }
+    case 'tk':
+      await answer();
+      return askTicketDate(ctx, message.chat.id, item);
+    case 'op':
+      await answer();
+      return sendCard(ctx, message.chat.id, item);
     case 'tm':
       await answer();
       return tg(ctx.env, 'editMessageReplyMarkup', { chat_id: message.chat.id, message_id: message.message_id, reply_markup: cardKeyboard(item, 'type') });
@@ -622,7 +857,11 @@ async function pick(ctx, { chatId, pid, choice, message, user }) {
 
   let data = null;
   if (choice === 'raw') {
-    data = { type: pending.forced || 'other', title: pending.query, url: pending.url || null };
+    const extra = pending.extra || {};
+    data = {
+      type: pending.forced || 'other', title: pending.query, url: pending.url || null,
+      price: extra.price || null, meta: extra.store ? { site: extra.store } : {},
+    };
   } else {
     const c = pending.candidates[Number(choice)];
     if (!c) return null;
@@ -630,6 +869,17 @@ async function pick(ctx, { chatId, pid, choice, message, user }) {
     if (c.kind === 'tmdb') data = await tmdbDetails(ctx.env, c.media, c.id);
     else if (c.kind === 'book') data = await bookDetails(ctx.env, c.id);
     else if (c.kind === 'live') data = await liveItem(c);
+    else if (c.kind === 'product') {
+      // Страница магазина даёт картинку; название и цену берём из поиска (магазины часто прячут их от ботов).
+      let page = await itemFromLink(ctx.env, c.data.url);
+      // Если магазин вместо товара отдал заглушку (капча), её описание и картинку не берём.
+      if (!sameProduct(page.title, c.title)) page = { ...page, description: null, poster_url: null, price: null };
+      data = {
+        ...page, type: 'purchase', title: c.title,
+        price: c.data.price || page.price || pending.extra?.price || null,
+        meta: { site: c.data.store || page.meta?.site },
+      };
+    }
     if (data && pending.forced === 'anime') data.type = 'anime';
     if (!data) data = { type: c.type, title: c.title, year: c.year, meta: c.author ? { author: c.author } : {} };
   }
