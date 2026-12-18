@@ -1,0 +1,180 @@
+// Работа с таблицей items и оформление карточек для бота.
+import { esc, trimTo, button } from './telegram.js';
+
+export const TYPES = {
+  movie:    { one: 'Фильм',   icon: '🎬' },
+  series:   { one: 'Сериал',  icon: '📺' },
+  anime:    { one: 'Аниме',   icon: '🌸' },
+  book:     { one: 'Книга',   icon: '📚' },
+  game:     { one: 'Игра',    icon: '🎮' },
+  purchase: { one: 'Покупка', icon: '🛍️' },
+  other:    { one: 'Другое',  icon: '✨' },
+};
+
+export const STATUSES = ['want', 'in_progress', 'done'];
+
+const DONE = { movie: 'Посмотрено', series: 'Посмотрено', anime: 'Посмотрено', book: 'Прочитано', game: 'Пройдено', purchase: 'Куплено' };
+const PROGRESS = { movie: 'Смотрим', series: 'Смотрим', anime: 'Смотрим', book: 'Читаю', game: 'Играю', purchase: 'Выбираем' };
+
+export function statusLabel(type, status) {
+  if (status === 'done') return DONE[type] || 'Готово';
+  if (status === 'in_progress') return PROGRESS[type] || 'В процессе';
+  return 'Хочу';
+}
+
+const COLS = ['type', 'title', 'original_title', 'year', 'description', 'poster_url', 'url', 'price', 'status', 'note', 'meta', 'source', 'added_by', 'added_by_tg'];
+
+/** Добавить запись. Возвращает { item, duplicate }. */
+export async function insertItem(db, data, user) {
+  if (data.source) {
+    const existing = await db.prepare('SELECT * FROM items WHERE source = ?').bind(data.source).first();
+    if (existing) return { item: existing, duplicate: true };
+  }
+  const row = {
+    type: TYPES[data.type] ? data.type : 'other',
+    title: trimTo(data.title || 'Без названия', 300),
+    original_title: data.original_title || null,
+    year: data.year || null,
+    description: data.description ? trimTo(data.description, 2000) : null,
+    poster_url: data.poster_url || null,
+    url: data.url || null,
+    price: data.price || null,
+    status: STATUSES.includes(data.status) ? data.status : 'want',
+    note: data.note || null,
+    meta: data.meta && Object.keys(data.meta).length ? JSON.stringify(data.meta) : null,
+    source: data.source || null,
+    added_by: user.name,
+    added_by_tg: user.id,
+  };
+  const item = await db
+    .prepare(`INSERT INTO items (${COLS.join(', ')}) VALUES (${COLS.map(() => '?').join(', ')}) RETURNING *`)
+    .bind(...COLS.map((c) => row[c]))
+    .first();
+  return { item, duplicate: false };
+}
+
+export function getItem(db, id) {
+  return db.prepare('SELECT * FROM items WHERE id = ?').bind(id).first();
+}
+
+export function updateItem(db, id, fields) {
+  const keys = Object.keys(fields);
+  return db
+    .prepare(`UPDATE items SET ${keys.map((k) => `${k} = ?`).join(', ')}, updated_at = strftime('%Y-%m-%dT%H:%M:%SZ','now') WHERE id = ? RETURNING *`)
+    .bind(...keys.map((k) => fields[k]), id)
+    .first();
+}
+
+export function deleteItem(db, id) {
+  return db.prepare('DELETE FROM items WHERE id = ?').bind(id).run();
+}
+
+export async function listItems(db, { type = null, status = null, limit = 15 } = {}) {
+  const where = [];
+  const args = [];
+  if (type) { where.push('type = ?'); args.push(type); }
+  if (status) { where.push('status = ?'); args.push(status); }
+  const sql = `SELECT id, type, title, year, status FROM items ${where.length ? `WHERE ${where.join(' AND ')}` : ''} ORDER BY created_at DESC, id DESC LIMIT ?`;
+  const { results } = await db.prepare(sql).bind(...args, limit).all();
+  return results;
+}
+
+// ---------- варианты выбора для кнопок ----------
+
+export async function savePending(db, chatId, payload) {
+  await db.prepare("DELETE FROM pending WHERE created_at < strftime('%Y-%m-%dT%H:%M:%SZ','now','-2 days')").run();
+  const row = await db
+    .prepare('INSERT INTO pending (chat_id, payload) VALUES (?, ?) RETURNING id')
+    .bind(chatId, JSON.stringify(payload))
+    .first();
+  return row.id;
+}
+
+export async function loadPending(db, id) {
+  const row = await db.prepare('SELECT payload FROM pending WHERE id = ?').bind(id).first();
+  return row ? JSON.parse(row.payload) : null;
+}
+
+// ---------- карточка ----------
+
+function parseMeta(raw) {
+  if (!raw) return {};
+  if (typeof raw === 'object') return raw;
+  try { return JSON.parse(raw) || {}; } catch { return {}; }
+}
+
+function plural(n, [one, few, many]) {
+  const a = Math.abs(n) % 100;
+  const b = a % 10;
+  if (a > 10 && a < 20) return many;
+  if (b > 1 && b < 5) return few;
+  if (b === 1) return one;
+  return many;
+}
+
+export function shortLine(item) {
+  const t = TYPES[item.type] || TYPES.other;
+  const year = item.year ? ` (${item.year})` : '';
+  return `${t.icon} ${item.title}${year}`;
+}
+
+/** Текст карточки в HTML-разметке Telegram. */
+export function cardText(item, siteUrl, { header } = {}) {
+  const t = TYPES[item.type] || TYPES.other;
+  const m = parseMeta(item.meta);
+  const lines = [];
+  if (header) lines.push(header, '');
+  lines.push(`<b>${esc(item.title)}</b>${item.year ? ` (${item.year})` : ''}`);
+  if (item.original_title) lines.push(`<i>${esc(item.original_title)}</i>`);
+  lines.push(`${t.icon} ${t.one} · ${statusLabel(item.type, item.status)}`);
+
+  const details = [];
+  if (m.author) details.push(esc(m.author));
+  if (m.seasons) details.push(`${m.seasons} ${plural(m.seasons, ['сезон', 'сезона', 'сезонов'])}`);
+  if (m.episodes) details.push(`${m.episodes} ${plural(m.episodes, ['серия', 'серии', 'серий'])}`);
+  if (m.runtime) details.push(`${m.runtime} мин`);
+  if (m.pages) details.push(`${m.pages} стр.`);
+  if (item.price) details.push(esc(item.price));
+  if (m.tmdb_rating) details.push(`TMDB ${m.tmdb_rating}`);
+  if (details.length) lines.push(details.join(' · '));
+  if (Array.isArray(m.genres) && m.genres.length) lines.push(esc(m.genres.join(', ')));
+
+  if (item.description) lines.push('', esc(trimTo(item.description, 350)));
+  if (item.note) lines.push('', `📝 ${esc(item.note)}`);
+
+  const links = [];
+  if (item.url) links.push(`<a href="${esc(item.url)}">${item.type === 'purchase' ? 'магазин' : 'источник'}</a>`);
+  if (siteUrl) links.push(`<a href="${esc(siteUrl)}">полка</a>`);
+  const by = item.added_by ? `добавил(а) ${esc(item.added_by)}` : '';
+  lines.push('', [by, links.join(' · ')].filter(Boolean).join(' · '));
+  return lines.join('\n');
+}
+
+/** Кнопки под карточкой. mode: 'main' | 'type' | 'confirm-delete' */
+export function cardKeyboard(item, mode = 'main') {
+  const id = item.id;
+  if (mode === 'type') {
+    const rows = [];
+    const entries = Object.entries(TYPES);
+    for (let i = 0; i < entries.length; i += 3) {
+      rows.push(entries.slice(i, i + 3).map(([k, v]) => button(`${v.icon} ${v.one}`, `ty:${id}:${k}`)));
+    }
+    rows.push([button('← Назад', `v:${id}`)]);
+    return { inline_keyboard: rows };
+  }
+  if (mode === 'confirm-delete') {
+    return {
+      inline_keyboard: [[button('🗑 Да, удалить', `dy:${id}`), button('Отмена', `v:${id}`)]],
+    };
+  }
+  const statusRow = STATUSES.map((s) => {
+    const label = statusLabel(item.type, s);
+    return button(item.status === s ? `● ${label}` : label, `st:${id}:${s}`);
+  });
+  return {
+    inline_keyboard: [
+      statusRow,
+      [button('🏷 Тип', `tm:${id}`), button('🗑 Удалить', `dl:${id}`)],
+    ],
+  };
+}
