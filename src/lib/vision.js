@@ -1,42 +1,81 @@
-// Распознавание картинок: Claude (если задан ANTHROPIC_API_KEY),
-// а запасной вариант — бесплатная модель Cloudflare Workers AI.
+// Распознавание: что за фильм/книга/игра на скриншоте или в описании словами.
+// Claude (если задан ANTHROPIC_API_KEY), запасной вариант для картинок — бесплатный Workers AI.
 import Anthropic from '@anthropic-ai/sdk';
 import { tgApiBase } from './telegram.js';
 
-// Какая модель что делает: сложное (узнать кадр) — Opus, поиск в интернете — Sonnet,
-// быстрые догадки по тексту — Haiku. Каждую можно заменить переменной в настройках Cloudflare.
+// Какая модель что делает. Каждую можно заменить переменной в настройках Cloudflare.
+// Узнать фильм по кадру или смутному описанию — это знания, тут нужен самый сильный Opus.
+// Веб-поиск запускается только кнопкой и идёт через более дешёвый Sonnet.
 export function claudeModels(env) {
   return {
     vision: env.CLAUDE_MODEL_VISION || 'claude-opus-5-5',
+    text: env.CLAUDE_MODEL_TEXT || 'claude-opus-5-5',
     search: env.CLAUDE_MODEL_SEARCH || 'claude-sonnet-5-5',
-    fast: env.CLAUDE_MODEL_FAST || 'claude-haiku-5-5',
   };
 }
 const CLAUDE_MEDIA = new Set(['image/jpeg', 'image/png', 'image/gif', 'image/webp']);
-// Схема ответа: модель обязана вернуть ровно такой JSON.
+const TYPE_LIST = ['movie', 'series', 'anime', 'book', 'game', 'purchase', 'event', 'place', 'unknown'];
+const TYPES = new Set(TYPE_LIST);
+
+// Схема ответа Claude: список догадок, самая вероятная первой.
 const SCHEMA = {
   type: 'object',
   properties: {
-    type: { type: 'string', enum: ['movie', 'series', 'anime', 'book', 'game', 'purchase', 'event', 'place', 'unknown'] },
-    title: { type: 'string' },
-    alt_titles: { type: 'array', items: { type: 'string' } },
-    year: { type: 'integer', description: 'Release year, 0 if unknown' },
-    author: { type: 'string', description: 'Book author, empty if not a book' },
-    confidence: { type: 'number', description: 'From 0 to 1' },
+    candidates: {
+      type: 'array',
+      description: 'Most likely first, up to 5',
+      items: {
+        type: 'object',
+        properties: {
+          type: { type: 'string', enum: TYPE_LIST },
+          title: { type: 'string' },
+          original_title: { type: 'string', description: 'Original or English title, empty if the same' },
+          year: { type: 'integer', description: 'Release year, 0 if unknown' },
+          author: { type: 'string', description: 'Book author, empty if not a book' },
+        },
+        required: ['type', 'title', 'original_title', 'year', 'author'],
+        additionalProperties: false,
+      },
+    },
+    confidence: { type: 'number', description: 'From 0 to 1, for the first candidate' },
     visible_text: { type: 'string' },
   },
-  required: ['type', 'title', 'alt_titles', 'year', 'author', 'confidence', 'visible_text'],
+  required: ['candidates', 'confidence', 'visible_text'],
   additionalProperties: false,
 };
+
+const GUESS_FORMAT = `Reply with ONLY a JSON object, no prose:
+{"candidates":[{"type":"movie|series|anime|book|game|purchase|event|place|unknown","title":"exact title",
+  "original_title":"original or English title, or empty","year":release year or 0,"author":"book author or empty"}],
+ "confidence":number from 0 to 1 for the first candidate,
+ "visible_text":"short summary of the text visible in the image, or empty"}
+Put the most likely candidate first and add other plausible ones, up to 5 in total.
+If the user names a type ("сериал", "фильм", "книга", "аниме"), every candidate must be of that type.
+Use type "event" for a live event (concert, theatre play, musical, stand-up, exhibition, festival): "title" is the performer or show name.
+Use type "place" for a restaurant, cafe, bar or other place to eat or drink: "title" is its name.
+If nothing fits, return an empty list.`;
+
+const IMAGE_INTRO = `You help two people keep a shared list of things to watch, read, play or buy.
+Look at this screenshot (it may be a frame from a TikTok/Instagram reel, a poster, a book cover, a game, or a product photo) and identify the specific title it shows.
+Use every clue: on-screen text, subtitles, captions, logos, watermarks, channel names, recognizable actors, characters or scenes.
+Be precise about which entry of a franchise it is: tell sequels, prequels, remakes and reboots apart by the actors and their age, costumes, film grain and the era of the visual effects.`;
+
+const PROMPT = `${IMAGE_INTRO}
+${GUESS_FORMAT}`;
+
+const TEXT_PROMPT = `You help two people keep a shared list of things to watch, read, play or buy.
+The user wrote a message (often in Russian) describing something, maybe vaguely: a plot, a scene, an actor, a quote, or a half-remembered or translated title.
+Identify the specific movies, series, anime, books or games they may mean. Think of local titles too: Russian, Ukrainian, Korean, Turkish and other non-English shows.
+${GUESS_FORMAT}`;
 
 const DEFAULT_MODELS = [
   '@cf/meta/llama-4-scout-17b-16e-instruct',
   '@cf/mistralai/mistral-small-3.1-24b-instruct',
 ];
 
-const TYPES = new Set(['movie', 'series', 'anime', 'book', 'game', 'purchase', 'event', 'place', 'unknown']);
-
-const FORMAT = `Reply with ONLY a JSON object, no prose:
+// Формат для бесплатной модели Workers AI (она хуже держит сложную схему).
+const WORKERS_PROMPT = `${IMAGE_INTRO}
+Reply with ONLY a JSON object, no prose:
 {"type":"movie|series|anime|book|game|purchase|event|place|unknown",
  "title":"most likely exact title (original or English)",
  "alt_titles":["other likely titles or translations, up to 3"],
@@ -44,21 +83,7 @@ const FORMAT = `Reply with ONLY a JSON object, no prose:
  "author":null or "book author",
  "confidence":number from 0 to 1,
  "visible_text":"short summary of the text visible in the image"}
-Use type "event" for a live event: a concert, gig, theatre play, musical, stand-up, exhibition or festival; then "title" is the performer or show name and "visible_text" keeps any city, venue or dates.
-Use type "place" for a restaurant, cafe, bar, bakery or other place to eat or drink; then "title" is its name and "visible_text" keeps any city or address.
 If you can't identify a specific title, use type "unknown" and put your best guess (or "") in title.`;
-
-const PROMPT = `You help two people keep a shared list of things to watch, read, play or buy.
-Look at this screenshot (it may be a frame from a TikTok/Instagram reel, a poster, a book cover, a game, or a product photo) and identify the specific title it shows.
-Use every clue: on-screen text, subtitles, captions, logos, watermarks, channel names, recognizable actors, characters or scenes.
-Be precise about which entry of a franchise it is: tell sequels, prequels, remakes and reboots apart by the actors and their age, costumes, film grain and the era of the visual effects.
-${FORMAT}`;
-
-const TEXT_PROMPT = `You help two people keep a shared list of things to watch, read, play or buy.
-The user wrote a message (often in Russian) describing something, maybe vaguely: a plot, a scene, an actor, a quote, or a half-remembered title.
-Identify the specific movie, series, anime, book, game or product they mean.
-Put the best match in "title" and other titles that also fit the description in "alt_titles". Leave "visible_text" empty.
-${FORMAT}`;
 
 function toBase64(bytes) {
   let binary = '';
@@ -84,31 +109,55 @@ export function parseVisionJson(raw) {
 
 function normalize(result) {
   if (!result) return null;
-  const type = TYPES.has(result.type) ? result.type : 'unknown';
-  const clean = (s) => String(s || '').replace(/\s+/g, ' ').trim().slice(0, 150);
-  const title = clean(result.title);
-  const alt = (Array.isArray(result.alt_titles) ? result.alt_titles : [])
-    .map(clean).filter((t) => t && t.toLowerCase() !== title.toLowerCase()).slice(0, 3);
-  const year = Number(result.year);
+  const clean = (v) => String(v || '').replace(/\s+/g, ' ').trim().slice(0, 150);
+  const toYear = (v) => {
+    const y = Number(v);
+    return Number.isFinite(y) && y > 1800 && y < 2100 ? y : null;
+  };
+  let candidates;
+  if (Array.isArray(result.candidates)) {
+    candidates = result.candidates.map((c) => ({
+      type: TYPES.has(c?.type) ? c.type : 'unknown',
+      title: clean(c?.title),
+      original_title: clean(c?.original_title) || null,
+      year: toYear(c?.year),
+      author: clean(c?.author) || null,
+    }));
+  } else {
+    // Старый формат (Workers AI): одно название и альтернативы того же типа.
+    const type = TYPES.has(result.type) ? result.type : 'unknown';
+    const alt = Array.isArray(result.alt_titles) ? result.alt_titles : [];
+    candidates = [
+      { type, title: clean(result.title), original_title: null, year: toYear(result.year), author: clean(result.author) || null },
+      ...alt.map((t) => ({ type, title: clean(t), original_title: null, year: null, author: null })),
+    ];
+  }
+  const seen = new Set();
+  candidates = candidates.filter((c) => {
+    const key = `${c.type}:${c.title.toLowerCase()}`;
+    if (!c.title || seen.has(key)) return false;
+    seen.add(key);
+    return true;
+  }).slice(0, 5);
+  const top = candidates[0] || { type: 'unknown', title: '', year: null, author: null };
   return {
-    type,
-    title,
-    alt_titles: alt,
-    year: Number.isFinite(year) && year > 1800 && year < 2100 ? year : null,
-    author: clean(result.author) || null,
+    type: top.type,
+    title: top.title,
+    alt_titles: candidates.slice(1).map((c) => c.title),
+    year: top.year,
+    author: top.author,
+    candidates,
     confidence: Math.max(0, Math.min(1, Number(result.confidence) || 0)),
     visible_text: clean(result.visible_text),
   };
 }
 
-const WEB_SEARCH_BELOW = 0.75; // ниже этой уверенности Claude перепроверяет ответ в интернете
-
-function claudeClient(env) {
+function claudeClient(env, timeout = 60_000) {
   return new Anthropic({
     apiKey: env.ANTHROPIC_API_KEY,
     baseURL: env.ANTHROPIC_API || undefined,
     maxRetries: 1,
-    timeout: 50_000,
+    timeout,
   });
 }
 
@@ -133,35 +182,21 @@ function claudeText(msg) {
   return msg.content.filter((b) => b.type === 'text').map((b) => b.text).join('');
 }
 
-/** parts — картинка (или ничего) перед текстом задания. */
-async function recognizeWithClaude(env, parts, prompt, model) {
+/** Одна догадка Claude без веб-поиска, ответ строго по схеме. parts — картинка (или ничего). */
+async function guessWithClaude(env, parts, prompt, model, effort) {
   const client = claudeClient(env);
-
-  // 1) Обычный ответ строго по схеме.
-  const msg = await client.beta.messages.create(claudeParams(env, model, [...parts, { type: 'text', text: prompt }], {
-    output_config: { format: { type: 'json_schema', schema: SCHEMA } },
-  }));
+  const output = { format: { type: 'json_schema', schema: SCHEMA } };
+  if (effort) output.effort = effort;
+  const msg = await client.beta.messages.create(
+    claudeParams(env, model, [...parts, { type: 'text', text: prompt }], { output_config: output }),
+  );
   if (msg.stop_reason === 'refusal') {
-    console.log(`vision ${model}: refusal ${msg.stop_details?.category || ''}`);
+    console.log(`guess ${model}: refusal ${msg.stop_details?.category || ''}`);
     return null;
   }
-  const first = normalize(parseVisionJson(claudeText(msg)));
-  if (!first) {
-    console.log(`vision ${model}: unparsable response ${claudeText(msg).slice(0, 300)}`);
-    return null;
-  }
-  const result = { ...first, model: msg.model || model };
-  if (env.CLAUDE_WEB_SEARCH === '0' || first.confidence >= WEB_SEARCH_BELOW) return result;
-
-  // 2) Не уверен — перепроверяем с веб-поиском. Ошибка здесь не страшна: остаётся ответ из шага 1.
-  try {
-    const searchModel = claudeModels(env).search;
-    const checked = await verifyWithWebSearch(env, client, searchModel, parts, prompt, first);
-    if (checked) return { ...checked, model: `${msg.model || model}+${searchModel}+web` };
-  } catch (err) {
-    console.log(`vision web search failed: ${err && err.status || ''} ${err && err.message || err}`);
-  }
-  return result;
+  const result = normalize(parseVisionJson(claudeText(msg)));
+  if (!result) console.log(`guess ${model}: unparsable response ${claudeText(msg).slice(0, 300)}`);
+  return result ? { ...result, model: msg.model || model } : null;
 }
 
 /** Запрос с веб-поиском. Поиск идёт на стороне API; если он не уложился в один ответ (pause_turn), продолжаем. */
@@ -184,14 +219,35 @@ async function runWithWebSearch(env, client, model, content, maxUses = 3) {
   return msg;
 }
 
-async function verifyWithWebSearch(env, client, model, parts, prompt, first) {
-  const text = `${prompt}
-
-A first guess was: ${JSON.stringify(first)}
-You are not sure yet. Use web search to verify or correct it: search for the visible text, quotes, subtitles, actor or character names, or a short description of the plot or scene.
-After searching, reply with ONLY the JSON object in the format above, nothing else.`;
-  const msg = await runWithWebSearch(env, client, model, [...parts, { type: 'text', text }]);
-  return msg ? normalize(parseVisionJson(claudeText(msg))) : null;
+/**
+ * Поиск в интернете по кнопке «Поискать в интернете»: text — описание или подпись,
+ * image — та же картинка ({ bytes, mime }), firstGuess — что предлагалось без поиска.
+ */
+export async function guessWithWebSearch(env, { text = '', image = null, firstGuess = [] } = {}) {
+  if (!env.ANTHROPIC_API_KEY) return { error: 'no-ai' };
+  const model = claudeModels(env).search;
+  const parts = [];
+  if (image && CLAUDE_MEDIA.has(image.mime)) {
+    parts.push({ type: 'image', source: { type: 'base64', media_type: image.mime, data: toBase64(image.bytes) } });
+  }
+  const intro = parts.length ? IMAGE_INTRO : TEXT_PROMPT.split('\n').slice(0, 3).join('\n');
+  const prompt = `${intro}
+${text ? `The user's message or caption:\n"${String(text).slice(0, 1000)}"\n` : ''}${firstGuess.length ? `Guesses without search, which the user rejected: ${firstGuess.slice(0, 5).join('; ')}.\n` : ''}
+Use web search to find what they mean: search for key plot details, quotes, visible text, actor or character names, in Russian and in English.
+${GUESS_FORMAT}`;
+  try {
+    const msg = await runWithWebSearch(env, claudeClient(env, 120_000), model, [...parts, { type: 'text', text: prompt }]);
+    if (!msg) return { error: 'failed' };
+    const result = normalize(parseVisionJson(claudeText(msg)));
+    if (!result) {
+      console.log(`web guess: unparsable response ${claudeText(msg).slice(0, 300)}`);
+      return { error: 'failed' };
+    }
+    return { ...result, model: `${msg.model || model}+web` };
+  } catch (err) {
+    console.log(`web guess failed: ${err && err.status || ''} ${err && err.message || err}`);
+    return { error: 'failed' };
+  }
 }
 
 const EVENT_KINDS = new Set(['concert', 'theatre', 'comedy', 'exhibition', 'festival', 'sport', 'other']);
@@ -271,7 +327,7 @@ async function searchLive(env, prompt, label) {
   if (!env.ANTHROPIC_API_KEY) return { error: 'no-ai' };
   const model = claudeModels(env).search;
   try {
-    const msg = await runWithWebSearch(env, claudeClient(env), model, [{ type: 'text', text: prompt }], 5);
+    const msg = await runWithWebSearch(env, claudeClient(env, 120_000), model, [{ type: 'text', text: prompt }], 5);
     if (!msg) return { error: 'failed' };
     const raw = parseVisionJson(claudeText(msg));
     if (!raw) {
@@ -301,12 +357,13 @@ export async function searchPlaces(env, query) {
 export async function recognizeImage(env, bytes, mime = 'image/jpeg', hint = '') {
   if (!env.ANTHROPIC_API_KEY && !env.AI) return { error: 'no-ai' };
   const base64 = toBase64(bytes);
-  const prompt = hint ? `${PROMPT}\n\nExtra context from the user or the page: ${hint.slice(0, 500)}` : PROMPT;
+  const extra = hint ? `\n\nExtra context from the user or the page: ${hint.slice(0, 500)}` : '';
+  const prompt = PROMPT + extra;
 
   if (env.ANTHROPIC_API_KEY && CLAUDE_MEDIA.has(mime) && base64.length < 5_000_000) {
     try {
       const image = { type: 'image', source: { type: 'base64', media_type: mime, data: base64 } };
-      const result = await recognizeWithClaude(env, [image], prompt, claudeModels(env).vision);
+      const result = await guessWithClaude(env, [image], prompt, claudeModels(env).vision);
       if (result) return result;
     } catch (err) {
       console.log(`vision claude failed: ${err && err.status || ''} ${err && err.message || err}`);
@@ -324,7 +381,7 @@ export async function recognizeImage(env, bytes, mime = 'image/jpeg', hint = '')
           role: 'user',
           content: [
             { type: 'image_url', image_url: { url: dataUrl } },
-            { type: 'text', text: prompt },
+            { type: 'text', text: WORKERS_PROMPT + extra },
           ],
         }],
         max_tokens: 400,
@@ -345,7 +402,8 @@ export async function recognizeText(env, text) {
   if (!env.ANTHROPIC_API_KEY) return { error: 'no-ai' };
   const prompt = `${TEXT_PROMPT}\n\nThe user's message:\n${String(text).slice(0, 1000)}`;
   try {
-    return (await recognizeWithClaude(env, [], prompt, claudeModels(env).fast)) || { error: 'failed' };
+    // Описание — задача на знания, долго думать не нужно: effort low делает ответ дешёвым.
+    return (await guessWithClaude(env, [], prompt, claudeModels(env).text, 'low')) || { error: 'failed' };
   } catch (err) {
     console.log(`text recognition failed: ${err && err.status || ''} ${err && err.message || err}`);
     return { error: 'failed' };
