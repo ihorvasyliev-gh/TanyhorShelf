@@ -2,13 +2,15 @@
 import { tg, allowedUsers, esc, button, trimTo } from './telegram.js';
 import {
   searchTmdb, tmdbDetails, searchBooks, bookDetails, itemFromLink, fetchPage, searchSteam, steamDetails, epicSearchUrl,
+  parseYouTubeUrl, youtubeDetails, youtubeBestThumb, isTikTokUrl, tiktokOembed, canonicalLinkUrl, isBlockedPage,
 } from './sources.js';
 import {
-  recognizeImage, recognizeText, guessWithWebSearch, searchEvents, searchPlaces, searchProducts,
+  recognizeImage, recognizeText, guessWithWebSearch, searchEvents, searchPlaces, searchProducts, lookupUrlWithClaude,
   downloadTelegramFile, downloadImage,
 } from './vision.js';
 import {
   TYPES, STATUSES, statusLabel, insertItem, getItem, updateItem, deleteItem, listItems,
+  searchItems, wantTypeCounts, pickRandomWant,
   savePending, loadPending, cardText, cardKeyboard, shortLine, formatDate, eventLine,
   parseMeta, ticketLine, updatePending, deletePending, findTicketQuestion, upcomingTickets,
 } from './items.js';
@@ -24,6 +26,7 @@ const PREFIXES = [
   [/^(аниме|anime)(?=[\s:—-]|$)[\s:—-]*/i, 'anime'],
   [/^(книга|книгу|book)(?=[\s:—-]|$)[\s:—-]*/i, 'book'],
   [/^(игра|игру|game)(?=[\s:—-]|$)[\s:—-]*/i, 'game'],
+  [/^(видео|ютуб|youtube|video)(?=[\s:—-]|$)[\s:—-]*/i, 'video'],
   [/^(купить|покупка|хочу купить|buy)(?=[\s:—-]|$)[\s:—-]*/i, 'purchase'],
   [/^(другое|other)(?=[\s:—-]|$)[\s:—-]*/i, 'other'],
 ];
@@ -72,7 +75,9 @@ function cinemaIntent(text) {
 
 const LIST_TYPES = {
   фильмы: 'movie', фильм: 'movie', сериалы: 'series', сериал: 'series', аниме: 'anime',
-  книги: 'book', книга: 'book', игры: 'game', игра: 'game', покупки: 'purchase', покупка: 'purchase',
+  книги: 'book', книга: 'book', игры: 'game', игра: 'game',
+  видео: 'video', ютуб: 'video', youtube: 'video', video: 'video',
+  покупки: 'purchase', покупка: 'purchase',
   события: 'event', событие: 'event', концерты: 'event', места: 'place', рестораны: 'place',
   другое: 'other',
 };
@@ -86,24 +91,27 @@ const HELP = [
   '• Можно описать словами: <i>фильм, в котором подменили маму</i>.',
   '• Концерты, театр, выставки: <i>концерт Hozier в Дублине</i>. Найду ближайшие даты и площадку.',
   '• Куда поесть: <i>рамен в Дублине</i> или <i>ресторан Chapter One</i>. Найду адрес и ссылку на карту.',
+  '• YouTube: обычные ролики сразу сохранятся в «▶️ Видео» с названием, каналом и превью (а если это трейлер — под карточкой есть кнопка «🔍 Распознать, что внутри»). Shorts распознаются как рилсы.',
   '• Пришлите скриншот (кадр из рилса, постер, обложку, товар): я попробую узнать, что на нём.',
-  '• Пришлите ссылку: на товар, рилс, IMDb, TMDB или что угодно.',
+  '• Пришлите ссылку: на YouTube, Steam, TikTok, рилс, товар, IMDb, TMDB или что угодно. Текст рядом станет заметкой.',
   '',
   '<b>Управление</b>',
-  '• Под каждой карточкой кнопки: статус, тип, удаление.',
+  '• Под каждой карточкой кнопки: статус, тип, «🔄 Обновить» (переподтянуть данные/картинку), удаление.',
   '• Ответьте на карточку текстом, и это станет заметкой. Ответ числом от 1 до 10 ставит оценку, «-» стирает заметку.',
   '• Нажали «Есть билеты» у события? Я спрошу дату и время, а на сайте появится кнопка «В календарь».',
   '• Идёте в кино: <i>Мстители: Доктор Дум в Arc Cinema</i> или <i>в кино на Дюну</i>. Найду фильм и спрошу сеанс.',
   '',
-  '• Картинки бот ищет сам (скрин, страница, Википедия). Если не нашёл: кнопка «🖼 Найти картинку» (поиск в интернете, пара центов) или ответьте на карточку своей фотографией. /pictures — поискать для всех без картинки.',
+  '• Картинки бот ищет сам (превью, скрин, страница, Википедия). Если не нашёл: кнопка «🖼 Найти картинку» или ответьте на карточку своей фотографией. /pictures — поискать для всех без картинки.',
   '',
-  '<b>Меню</b>',
+  '<b>Меню и поиск</b>',
   '• /menu — полка по категориям, кнопками.',
+  '• /random — случайная запись из «Хочу» (можно: /random фильмы, /random видео).',
+  '• /find — поиск по полке (например: /find дюна).',
   '• /tickets — наши билеты, ближайшие сверху.',
   '• /list — последние записи, /list книги — только книги.',
 ].join('\n');
 
-const MENU_TYPES = ['movie', 'series', 'book', 'game', 'purchase', 'event', 'place', 'anime', 'other'];
+const MENU_TYPES = ['movie', 'series', 'anime', 'book', 'game', 'video', 'purchase', 'event', 'place', 'other'];
 const PAGE = 8;
 
 /** Точка входа для одного апдейта Telegram. */
@@ -162,6 +170,15 @@ async function onMessage(msg, ctx) {
   if (/^\/pictures\b/i.test(text) || /^картинки$/i.test(text)) return backfillPictures(ctx, chatId);
   if (/^\/id\b/i.test(text)) return say(ctx, chatId, `Ваш Telegram ID: <code>${user.id}</code>`);
 
+  const findCmd = text.match(/^(?:\/(?:find|search)(?:@\w+)?|(?:найти|поиск)\s+(?:на|по)\s+полке)\s*(.*)$/i);
+  if (findCmd) return sendFind(ctx, chatId, findCmd[1].trim());
+
+  const randomCmd = text.match(/^(?:\/random(?:@\w+)?|рандом|что выбрать|что посмотреть|что почитать)\s*(.*)$/i);
+  if (randomCmd) {
+    const arg = randomCmd[1].trim().toLowerCase() || (/^что почитать/i.test(text) ? 'книги' : '');
+    return onRandomCommand(ctx, chatId, arg);
+  }
+
   const listCmd = text.match(/^(?:\/list(?:@\w+)?|список)\s*(.*)$/i);
   if (listCmd) return sendList(ctx, chatId, listCmd[1].trim().toLowerCase());
 
@@ -206,6 +223,11 @@ async function onMessage(msg, ctx) {
   const link = text.match(URL_RE);
   if (link) {
     const rest = text.replace(link[0], '').trim();
+    const yt = parseYouTubeUrl(link[0]);
+    if (yt) {
+      if (yt.isShort) return onYouTubeShort(ctx, chatId, user, yt, rest);
+      return addFromLink(ctx, chatId, user, link[0], rest);
+    }
     if (CLIP_HOSTS.test(link[0])) return onClipLink(ctx, chatId, user, link[0], rest);
     return addFromLink(ctx, chatId, user, link[0], rest);
   }
@@ -213,9 +235,31 @@ async function onMessage(msg, ctx) {
   return searchAndOffer(ctx, chatId, user, text);
 }
 
-async function addFromLink(ctx, chatId, user, url, note) {
+async function addFromLink(ctx, chatId, user, url, note, { preset = null } = {}) {
   await tg(ctx.env, 'sendChatAction', { chat_id: chatId, action: 'typing' });
-  const data = await itemFromLink(ctx.env, url);
+  const data = preset || await itemFromLink(ctx.env, url);
+  if (data.blocked) {
+    const host = data.meta?.site || '';
+    const hasAi = Boolean(ctx.env.ANTHROPIC_API_KEY);
+    const intro = data.type === 'video'
+      ? `Не смог получить название этого видео (возможно, доступ ограничен).${hasAi ? '\nПоискать данные через Claude или добавить как есть?' : '\nДобавить как есть?'}`
+      : `Сайт <b>${esc(host)}</b> не пустил бота (капча или защита).${data.slug ? `\nПо ссылке похоже на: <b>${esc(data.slug)}</b>.` : ''}${hasAi ? '\nПоискать данные через Claude или добавить как есть?' : '\nДобавить как есть?'}`;
+    return offerCandidates(ctx, chatId, {
+      query: data.title,
+      forced: data.type,
+      candidates: [],
+      intro,
+      url: data.url,
+      extra: {
+        note: note ? trimTo(note, 500) : null,
+        store: data.meta?.site || null,
+        source: data.source || null,
+        poster_url: data.poster_url || null,
+        meta: data.meta || null,
+      },
+      web: { mode: 'url', url: data.url, text: [data.slug, note, host].filter(Boolean).join(' — ') },
+    });
+  }
   if (note) data.note = trimTo(note, 500);
   let { item, duplicate } = await insertItem(ctx.db, data, user);
   if (!duplicate && !item.poster_url) item = await ensurePicture(ctx, item);
@@ -248,7 +292,7 @@ async function searchAndOffer(ctx, chatId, user, rawText) {
   if (cinema) rawText = `фильм ${query}`;
 
   // Описание словами: просим Claude понять, о чём речь (если он подключён).
-  const canGuess = ctx.env.ANTHROPIC_API_KEY && !['game', 'purchase', 'other'].includes(forced);
+  const canGuess = ctx.env.ANTHROPIC_API_KEY && !['game', 'video', 'purchase', 'other'].includes(forced);
   if (canGuess && looksLikeDescription(query)) {
     const done = await guessFromText(ctx, chatId, rawText, forced);
     if (done) return done;
@@ -262,8 +306,8 @@ async function searchAndOffer(ctx, chatId, user, rawText) {
   }
   const web = canGuess ? { text: rawText } : null;
 
-  // Игры, покупки и «другое» без поиска добавляем сразу как есть.
-  if (forced && !candidates.length && ['game', 'purchase', 'other'].includes(forced)) {
+  // Игры, видео, покупки и «другое» без поиска добавляем сразу как есть.
+  if (forced && !candidates.length && ['game', 'video', 'purchase', 'other'].includes(forced)) {
     const pid = await savePending(ctx.db, chatId, { query, forced, candidates: [] });
     return pick(ctx, { chatId, pid, choice: 'raw', user });
   }
@@ -374,10 +418,13 @@ async function liveItem(c) {
 }
 
 /** Кнопка «поискать в интернете»: Claude ищет по описанию (и картинке, если была). */
-async function webSearchFromPending(ctx, chatId, pending, message) {
+async function webSearchFromPending(ctx, chatId, pending, message, user) {
   const web = pending.web;
   if (pending.extra?.cinema) ctx.cinema = pending.extra.cinema;
   if (pending.extra?.fileId) ctx.photoFileId = pending.extra.fileId;
+  if (pending.extra?.note) ctx.note = pending.extra.note;
+  if (pending.extra?.replace) ctx.replace = pending.extra.replace;
+  if (pending.extra?.clipFallback) ctx.clipFallback = pending.extra.clipFallback;
   const msgId = message?.message_id || null;
   if (!web) return null;
   if (msgId) {
@@ -386,6 +433,7 @@ async function webSearchFromPending(ctx, chatId, pending, message) {
     });
   }
   if (web.mode === 'products') return productSearchFromPending(ctx, chatId, pending, msgId);
+  if (web.mode === 'url') return urlLookupFromPending(ctx, chatId, pending, msgId, user);
   let image = null;
   if (web.fileId) image = await downloadTelegramFile(ctx.env, web.fileId);
   else if (web.imageUrl) image = await downloadImage(web.imageUrl);
@@ -394,6 +442,38 @@ async function webSearchFromPending(ctx, chatId, pending, message) {
     return finishStatus(ctx, chatId, msgId, 'В интернете тоже не нашёл. Попробуйте описать по-другому или напишите название.');
   }
   return offerGuess(ctx, chatId, seen, { statusId: msgId, url: pending.url, fromWeb: true });
+}
+
+/** Кнопка «Найти данные через Claude» для ссылок, где сайт отдал капчу/заглушку. */
+async function urlLookupFromPending(ctx, chatId, pending, msgId, user) {
+  const res = await lookupUrlWithClaude(ctx.env, { url: pending.web.url, hint: pending.web.text });
+  if (res.error || !res.result?.title) {
+    return offerCandidates(ctx, chatId, {
+      query: pending.query, forced: pending.forced, candidates: [], url: pending.url,
+      extra: pending.extra, editMessageId: msgId,
+      intro: 'Не смог найти данные об этой странице в интернете. Добавить как есть?',
+    });
+  }
+  const r = res.result;
+  const data = {
+    type: r.type,
+    title: r.title,
+    description: r.description || null,
+    price: r.price || null,
+    url: pending.url || pending.web.url,
+    note: pending.extra?.note || null,
+    poster_url: pending.extra?.poster_url || null,
+    meta: { ...(pending.extra?.meta || {}), ...(r.store ? { site: r.store } : {}) },
+    source: pending.extra?.source || `link:${canonicalLinkUrl(pending.web.url).slice(0, 500)}`,
+  };
+  const who = user || { id: null, name: null };
+  let { item, duplicate } = await insertItem(ctx.db, data, who);
+  if (!duplicate && !item.poster_url) {
+    await tg(ctx.env, 'sendChatAction', { chat_id: chatId, action: 'upload_photo' });
+    item = await ensurePicture(ctx, item, { urls: r.image ? [r.image] : [] });
+  }
+  if (msgId) await tg(ctx.env, 'deleteMessage', { chat_id: chatId, message_id: msgId });
+  return sendCard(ctx, chatId, item, { header: duplicate ? 'Это уже есть на полке:' : '✅ Добавлено' });
 }
 
 /** Ссылка на поиск в магазине, если модель узнала магазин (пока только Amazon). */
@@ -493,19 +573,26 @@ async function offerCandidates(ctx, chatId, {
   if (web && !ctx.env.ANTHROPIC_API_KEY) web = null;
   if (ctx.cinema) extra = { ...(extra || {}), cinema: ctx.cinema };
   if (ctx.photoFileId) extra = { ...(extra || {}), fileId: ctx.photoFileId };
+  if (ctx.note && !extra?.note) extra = { ...(extra || {}), note: ctx.note };
+  if (ctx.replace && !extra?.replace) extra = { ...(extra || {}), replace: ctx.replace };
+  if (ctx.clipFallback && !extra?.clipFallback) extra = { ...(extra || {}), clipFallback: ctx.clipFallback };
   const pid = await savePending(ctx.db, chatId, { query, forced, candidates, url, web, extra });
   const rows = candidates.map((c, i) => {
     const icon = (TYPES[c.type] || TYPES.other).icon;
-    const extra = [c.year, c.author].filter(Boolean).join(', ');
-    const text = c.label || `${icon} ${c.title}${extra ? ` (${extra})` : ''}`;
+    const sub = [c.year, c.author].filter(Boolean).join(', ');
+    const text = c.label || `${icon} ${c.title}${sub ? ` (${sub})` : ''}`;
     return [button(trimTo(text, 60), `pk:${pid}:${i}`)];
   });
   // Поиск в интернете дороже (несколько центов), поэтому только по кнопке.
   if (web) {
-    const label = web.mode === 'products' ? '🔎 Найти ссылку на товар' : '🔎 Нет нужного — поискать в интернете';
+    const label = web.mode === 'products'
+      ? '🔎 Найти ссылку на товар'
+      : web.mode === 'url'
+        ? '🔎 Найти данные через Claude'
+        : '🔎 Нет нужного — поискать в интернете';
     rows.push([button(label, `pk:${pid}:web`)]);
   }
-  const rawType = TYPES[forced] || TYPES.other;
+  const rawType = TYPES[extra?.clipFallback ? 'video' : forced] || TYPES.other;
   if (!noRaw) rows.push([button(`✍️ Добавить как есть (${rawType.one.toLowerCase()})`, `pk:${pid}:raw`)]);
   rows.push([button('Отмена', `pk:${pid}:x`)]);
 
@@ -522,7 +609,7 @@ async function offerCandidates(ctx, chatId, {
 
 // ---------- картинки и рилсы ----------
 
-const CLIP_HOSTS = /^https?:\/\/(?:[\w-]+\.)*(?:instagram\.com|tiktok\.com|youtube\.com|youtu\.be|vk\.com|vkvideo\.ru|x\.com|twitter\.com|threads\.net|facebook\.com|fb\.watch|pinterest\.[a-z.]+|pin\.it)\//i;
+const CLIP_HOSTS = /^https?:\/\/(?:[\w-]+\.)*(?:instagram\.com|tiktok\.com|vk\.com|vkvideo\.ru|x\.com|twitter\.com|threads\.net|facebook\.com|fb\.watch|pinterest\.[a-z.]+|pin\.it)\//i;
 
 const VISION_TYPE_LABEL = {
   movie: 'фильм', series: 'сериал', anime: 'аниме', book: 'книга', game: 'игра', purchase: 'покупка',
@@ -536,29 +623,111 @@ async function onImage(ctx, chatId, user, fileId, caption) {
   return recognizeAndOffer(ctx, chatId, user, { file, hint: caption, statusId, fileId });
 }
 
+/** YouTube Shorts: тянем метаданные через oEmbed + HD-превью и распознаём как рилс; фоллбэк — видео. */
+async function onYouTubeShort(ctx, chatId, user, yt, note) {
+  const status = await say(ctx, chatId, '🔎 Смотрю, что в этом Shorts…');
+  const statusId = status?.result?.message_id || null;
+  const ytData = await youtubeDetails(ctx.env, yt);
+  const clipFallback = ytData && !ytData.blocked ? { ...ytData } : null;
+  if (note) ctx.note = trimTo(note, 500);
+  if (clipFallback) ctx.clipFallback = clipFallback;
+
+  const hint = [!ytData?.blocked && ytData?.title, ytData?.meta?.author, note].filter(Boolean).join(' — ');
+  const file = ytData?.poster_url ? await downloadImage(ytData.poster_url) : null;
+
+  if (!file) {
+    if (hint && ctx.env.ANTHROPIC_API_KEY) {
+      const seen = await recognizeText(ctx.env, hint);
+      if (!seen.error && seen.title) {
+        return offerGuess(ctx, chatId, seen, { statusId, url: yt.url, web: { text: hint } });
+      }
+    }
+    if (statusId) await tg(ctx.env, 'deleteMessage', { chat_id: chatId, message_id: statusId });
+    return addFromLink(ctx, chatId, user, yt.url, note, { preset: ytData });
+  }
+  return recognizeAndOffer(ctx, chatId, user, { file, hint, statusId, url: yt.url, imageUrl: ytData.poster_url, note, clipFallback });
+}
+
 async function onClipLink(ctx, chatId, user, url, note) {
   const status = await say(ctx, chatId, '🔎 Смотрю, что в этом видео…');
   const statusId = status?.result?.message_id || null;
-  const page = await fetchPage(url);
-  const hint = [page?.title, page?.description, note].filter(Boolean).join(' — ');
-  const file = page?.image ? await downloadImage(page.image) : null;
+  if (note) ctx.note = trimTo(note, 500);
+
+  let title = null;
+  let description = null;
+  let image = null;
+  let clipFallback = null;
+
+  if (isTikTokUrl(url)) {
+    const tt = await tiktokOembed(ctx.env, url);
+    if (tt) {
+      title = tt.title;
+      description = tt.author;
+      image = tt.image;
+      if (tt.title) {
+        clipFallback = {
+          type: 'video',
+          title: tt.title,
+          original_title: null,
+          year: null,
+          description: null,
+          poster_url: tt.image || null,
+          url: tt.url || url,
+          price: null,
+          meta: { ...(tt.author ? { author: tt.author } : {}), site: 'TikTok' },
+          source: `link:${canonicalLinkUrl(tt.url || url).slice(0, 500)}`,
+        };
+        ctx.clipFallback = clipFallback;
+      }
+    }
+  }
+  if (!image) {
+    const page = await fetchPage(url);
+    if (page && !isBlockedPage(page, url)) {
+      title = title || page.title || null;
+      description = description || page.description || null;
+    }
+    image = page?.image || null;
+  }
+
+  const hint = [title, description, note].filter(Boolean).join(' — ');
+  const file = image ? await downloadImage(image) : null;
 
   if (!file) {
-    // Превью не досталось: попробуем хотя бы по тексту страницы, иначе сохраним ссылку как есть.
+    // Превью не досталось: пробуем распознать хотя бы по тексту страницы/подписи, иначе сохраняем ссылку.
+    if (hint && ctx.env.ANTHROPIC_API_KEY) {
+      const seen = await recognizeText(ctx.env, hint);
+      if (!seen.error && seen.title) {
+        return offerGuess(ctx, chatId, seen, { statusId, url, web: { text: hint } });
+      }
+    }
     if (statusId) await tg(ctx.env, 'deleteMessage', { chat_id: chatId, message_id: statusId });
-    return addFromLink(ctx, chatId, user, url, note);
+    return addFromLink(ctx, chatId, user, url, note, { preset: clipFallback });
   }
-  return recognizeAndOffer(ctx, chatId, user, { file, hint, statusId, url, imageUrl: page.image });
+  return recognizeAndOffer(ctx, chatId, user, { file, hint, statusId, url, imageUrl: image, note, clipFallback });
 }
 
-async function recognizeAndOffer(ctx, chatId, user, { file, hint, statusId, url = null, fileId = null, imageUrl = null }) {
+async function recognizeAndOffer(ctx, chatId, user, {
+  file, hint, statusId, url = null, fileId = null, imageUrl = null, note = null, clipFallback = null,
+}) {
   const seen = await recognizeImage(ctx.env, file.bytes, file.mime, hint || '');
   const web = { text: hint || '', fileId, imageUrl };
   if (fileId) ctx.photoFileId = fileId; // скрин пригодится как картинка, если в базах её нет
+  if (note && !ctx.note) ctx.note = trimTo(note, 500);
+  if (clipFallback && !ctx.clipFallback) ctx.clipFallback = clipFallback;
   if (seen.error === 'no-ai') {
     return finishStatus(ctx, chatId, statusId, 'Распознавание картинок ещё не подключено. Напишите название текстом.');
   }
   if (seen.error || !seen.title) {
+    if (ctx.replace) {
+      if (!ctx.env.ANTHROPIC_API_KEY) {
+        return finishStatus(ctx, chatId, statusId, 'Не смог распознать фильм, книгу или игру в этом видео.');
+      }
+      return offerCandidates(ctx, chatId, {
+        query: '', forced: 'other', candidates: [], web, noRaw: true, editMessageId: statusId,
+        intro: 'Не понял по превью и названию, что внутри этого видео. Поискать в интернете?',
+      });
+    }
     const fallback = hint ? ` Попробую по подписи: «${esc(trimTo(hint, 80))}».` : '';
     if (hint && !url) {
       await finishStatus(ctx, chatId, statusId, `Не узнал, что на картинке.${fallback}`);
@@ -566,7 +735,7 @@ async function recognizeAndOffer(ctx, chatId, user, { file, hint, statusId, url 
     }
     if (url) {
       if (statusId) await tg(ctx.env, 'deleteMessage', { chat_id: chatId, message_id: statusId });
-      return addFromLink(ctx, chatId, user, url, '');
+      return addFromLink(ctx, chatId, user, url, note || '', { preset: clipFallback });
     }
     if (!ctx.env.ANTHROPIC_API_KEY) {
       return finishStatus(ctx, chatId, statusId, 'Не узнал, что на картинке. Напишите название текстом, и я найду.');
@@ -637,14 +806,82 @@ async function sendList(ctx, chatId, arg) {
   return say(ctx, chatId, lines.join('\n') + footer);
 }
 
+async function sendFind(ctx, chatId, query) {
+  if (!query) return say(ctx, chatId, 'Напишите, что искать на полке, например: <i>/find дюна</i> или <i>/find рамен</i>.');
+  const items = await searchItems(ctx.db, query, 10);
+  if (!items.length) return say(ctx, chatId, `На полке ничего не нашлось по «${esc(query)}».`);
+  const rows = items.map((it) => {
+    const mark = it.status === 'done' ? '✅' : it.status === 'in_progress' ? '▶️' : '•';
+    return [button(trimTo(`${mark} ${shortLine(it)}`, 60), `op:${it.id}`)];
+  });
+  return say(ctx, chatId, `<b>🔎 Нашёл на полке (${items.length}):</b> «${esc(query)}»`, {
+    reply_markup: { inline_keyboard: rows },
+  });
+}
+
+// ---------- рандомайзер ----------
+
+async function randomMenuScreen(ctx) {
+  const counts = await wantTypeCounts(ctx.db);
+  const total = Object.values(counts).reduce((a, b) => a + b, 0);
+  if (!total) {
+    return {
+      text: '<b>🎲 Что выбрать?</b>\n\nВ списке «Хочу» пока пусто — не из чего выбирать.',
+      keyboard: { inline_keyboard: [[button('← Меню', 'mn:home')]] },
+    };
+  }
+  const available = MENU_TYPES.filter((t) => counts[t] > 0);
+  const rows = [];
+  for (let i = 0; i < available.length; i += 2) {
+    rows.push(available.slice(i, i + 2).map((t) => button(`${TYPES[t].icon} ${MENU_LABELS[t]} (${counts[t]})`, `rd:${t}:0`)));
+  }
+  rows.push([button(`🎲 Из всего (${total})`, 'rd:all:0')]);
+  rows.push([button('← Меню', 'mn:home')]);
+  return {
+    text: '<b>🎲 Что выбрать?</b>\n\nВыберу случайную запись из статуса «Хочу». Из какой категории?',
+    keyboard: { inline_keyboard: rows },
+  };
+}
+
+async function onRandomCommand(ctx, chatId, arg) {
+  if (arg) {
+    const type = LIST_TYPES[arg] || (TYPES[arg] ? arg : null);
+    if (!type && !['всё', 'все', 'all'].includes(arg)) {
+      return say(ctx, chatId, 'Не понял категорию. Попробуйте <i>/random фильмы</i>, <i>/random видео</i> или просто <i>/random</i>.');
+    }
+    return sendRandomPick(ctx, chatId, type || 'all');
+  }
+  const { text, keyboard } = await randomMenuScreen(ctx);
+  return say(ctx, chatId, text, { reply_markup: keyboard });
+}
+
+async function sendRandomPick(ctx, chatId, type, { excludeId = null, replaceMessage = null } = {}) {
+  const scope = type && TYPES[type] ? type : 'all';
+  const { item, total } = await pickRandomWant(ctx.db, { type: scope === 'all' ? null : scope, excludeId });
+  if (!item) {
+    const what = scope === 'all' ? 'В списке «Хочу» пока пусто.' : `В категории «${MENU_LABELS[scope]}» нет записей со статусом «Хочу».`;
+    return say(ctx, chatId, what);
+  }
+  if (replaceMessage) {
+    await tg(ctx.env, 'deleteMessage', { chat_id: chatId, message_id: replaceMessage.message_id });
+  }
+  const label = scope === 'all' ? 'из «Хочу»' : `(${MENU_LABELS[scope].toLowerCase()})`;
+  return sendCard(ctx, chatId, item, {
+    header: `🎲 Случайный выбор ${label}:`,
+    randomType: total > 1 ? scope : null,
+  });
+}
+
 // ---------- меню ----------
 
 function menuKeyboard(ctx) {
   const rows = [];
-  for (let i = 0; i < MENU_TYPES.length; i += 3) {
-    rows.push(MENU_TYPES.slice(i, i + 3).map((t) => button(`${TYPES[t].icon} ${MENU_LABELS[t]}`, `mn:l:${t}:0`)));
+  const primary = MENU_TYPES.slice(0, 9);
+  for (let i = 0; i < primary.length; i += 3) {
+    rows.push(primary.slice(i, i + 3).map((t) => button(`${TYPES[t].icon} ${MENU_LABELS[t]}`, `mn:l:${t}:0`)));
   }
-  rows.push([button('📋 Всё подряд', 'mn:l:all:0'), button('🎫 Наши билеты', 'mn:t')]);
+  rows.push([button(`${TYPES.other.icon} ${MENU_LABELS.other}`, 'mn:l:other:0'), button('📋 Всё подряд', 'mn:l:all:0')]);
+  rows.push([button('🎲 Что выбрать?', 'mn:r'), button('🎫 Наши билеты', 'mn:t')]);
   const last = [button('❓ Как пользоваться', 'mn:h')];
   if (ctx.siteUrl) last.unshift({ text: '🌐 Открыть сайт', url: ctx.siteUrl });
   rows.push(last);
@@ -652,7 +889,7 @@ function menuKeyboard(ctx) {
 }
 
 const MENU_LABELS = {
-  movie: 'Фильмы', series: 'Сериалы', anime: 'Аниме', book: 'Книги', game: 'Игры',
+  movie: 'Фильмы', series: 'Сериалы', anime: 'Аниме', book: 'Книги', game: 'Игры', video: 'Видео',
   purchase: 'Покупки', event: 'События', place: 'Места', other: 'Другое',
 };
 
@@ -716,6 +953,10 @@ async function sendTickets(ctx, chatId) {
 async function onMenu(ctx, message, a, b, c) {
   if (a === 'home') return showScreen(ctx, message, MENU_TEXT, menuKeyboard(ctx));
   if (a === 'h') return showScreen(ctx, message, HELP, { inline_keyboard: [[button('← Меню', 'mn:home')]] });
+  if (a === 'r') {
+    const { text, keyboard } = await randomMenuScreen(ctx);
+    return showScreen(ctx, message, text, keyboard);
+  }
   if (a === 't') {
     const { text, keyboard } = await ticketsScreen(ctx);
     return showScreen(ctx, message, text, keyboard);
@@ -757,6 +998,109 @@ async function backfillPictures(ctx, chatId) {
     for (const it of left) lines.push(`${esc(shortLine(it))}  /i_${it.id}`);
   }
   return say(ctx, chatId, lines.join('\n'));
+}
+
+// ---------- обновление карточки и распознавание видео ----------
+
+async function fetchFreshForItem(ctx, item) {
+  const src = String(item.source || '');
+  const tmdbM = /^tmdb:(movie|tv):(\d+)$/.exec(src);
+  if (tmdbM) return tmdbDetails(ctx.env, tmdbM[1], tmdbM[2]);
+  const bookM = /^gbooks:(.+)$/.exec(src);
+  if (bookM) return bookDetails(ctx.env, bookM[1]);
+  const steamM = /^steam:(\d+)$/.exec(src);
+  if (steamM) return steamDetails(ctx.env, steamM[1]);
+  const ytM = /^youtube:([A-Za-z0-9_-]{11})$/.exec(src);
+  if (ytM) {
+    const m = parseMeta(item.meta);
+    return youtubeDetails(ctx.env, {
+      id: ytM[1],
+      isShort: Boolean(m.is_short),
+      url: item.url || `https://youtu.be/${ytM[1]}`,
+      watchUrl: `https://www.youtube.com/watch?v=${ytM[1]}`,
+    });
+  }
+  if (item.url) return itemFromLink(ctx.env, item.url);
+  return null;
+}
+
+/** Кнопка «🔄 Обновить»: переподтянуть метаданные/картинку, сохранив статус, заметку, оценку и билеты. */
+async function refreshCard(ctx, message, item) {
+  const chatId = message.chat.id;
+  await tg(ctx.env, 'sendChatAction', { chat_id: chatId, action: 'typing' });
+  const fresh = await fetchFreshForItem(ctx, item);
+  if (!fresh || fresh.blocked) {
+    return say(ctx, chatId, 'Не получилось обновить данные — сайт не ответил или защищён от ботов.');
+  }
+
+  const oldMeta = parseMeta(item.meta);
+  const mergedMeta = { ...oldMeta, ...(fresh.meta || {}) };
+  if (oldMeta.ticket_date) mergedMeta.ticket_date = oldMeta.ticket_date;
+  if (oldMeta.ticket_time) mergedMeta.ticket_time = oldMeta.ticket_time;
+  if (oldMeta.venue) mergedMeta.venue = oldMeta.venue;
+
+  const fields = {
+    title: trimTo(fresh.title || item.title, 300),
+    original_title: fresh.original_title ?? item.original_title,
+    year: fresh.year ?? item.year,
+    description: fresh.description ? trimTo(fresh.description, 2000) : item.description,
+    price: fresh.price ?? item.price,
+    url: fresh.url || item.url,
+    meta: JSON.stringify(mergedMeta),
+  };
+  if (item.type === 'other' && fresh.type && fresh.type !== 'other') {
+    fields.type = fresh.type;
+  }
+  if (fresh.poster_url && oldMeta.poster_kind !== 'photo') {
+    fields.poster_url = fresh.poster_url;
+  }
+  if (fresh.source && fresh.source !== item.source) {
+    const clash = await ctx.db
+      .prepare('SELECT id FROM items WHERE source = ? AND id <> ?')
+      .bind(fresh.source, item.id)
+      .first()
+      .catch(() => null);
+    if (!clash) fields.source = fresh.source;
+  }
+
+  let updated = await updateItem(ctx.db, item.id, fields);
+  if (!updated.poster_url) updated = await ensurePicture(ctx, updated);
+
+  if (!message.photo && updated.poster_url) {
+    await tg(ctx.env, 'deleteMessage', { chat_id: chatId, message_id: message.message_id });
+    return sendCard(ctx, chatId, updated, { header: '🔄 Обновлено' });
+  }
+  return editCard(ctx, message, updated, 'main', '🔄 Обновлено');
+}
+
+/** Кнопка «🔍 Распознать, что внутри» под карточкой видео (трейлер, обзор игры/книги/товара). */
+async function recognizeVideoCard(ctx, message, item, user) {
+  const chatId = message.chat.id;
+  const status = await say(ctx, chatId, '🔎 Смотрю, о чём это видео…');
+  const statusId = status?.result?.message_id || null;
+  const m = parseMeta(item.meta);
+
+  ctx.replace = { id: item.id, msgId: message.message_id };
+  if (item.note) ctx.note = item.note;
+
+  const hint = [item.title, m.author, item.description ? trimTo(item.description, 200) : '', item.note]
+    .filter(Boolean)
+    .join(' — ');
+
+  let imageUrl = item.poster_url;
+  if (!imageUrl && m.youtube_id) imageUrl = await youtubeBestThumb(m.youtube_id);
+  const file = imageUrl ? await downloadImage(imageUrl) : null;
+
+  if (file) {
+    return recognizeAndOffer(ctx, chatId, user, { file, hint, statusId, imageUrl, note: item.note });
+  }
+  if (hint && ctx.env.ANTHROPIC_API_KEY) {
+    const seen = await recognizeText(ctx.env, hint);
+    if (!seen.error && seen.title) {
+      return offerGuess(ctx, chatId, seen, { statusId, web: { text: hint } });
+    }
+  }
+  return finishStatus(ctx, chatId, statusId, 'Не смог распознать фильм, книгу или игру в этом видео.');
 }
 
 // ---------- билеты ----------
@@ -828,8 +1172,8 @@ async function onReplyToCard(ctx, chatId, itemId, text) {
 
 // ---------- карточка ----------
 
-export async function sendCard(ctx, chatId, item, { header } = {}) {
-  const keyboard = cardKeyboard(item);
+export async function sendCard(ctx, chatId, item, { header, randomType = null } = {}) {
+  const keyboard = cardKeyboard(item, 'main', { randomType });
   if (item.poster_url) {
     let caption = cardText(item, ctx.siteUrl, { header });
     if (caption.length > 1024) caption = cardText({ ...item, description: trimTo(item.description, 120) }, ctx.siteUrl, { header });
@@ -863,7 +1207,7 @@ async function editCard(ctx, message, item, mode = 'main', header) {
 function itemIdFromMarkup(markup) {
   for (const row of markup?.inline_keyboard || []) {
     for (const b of row) {
-      const m = String(b.callback_data || '').match(/^(?:st|tm|dl|ty|v|dy|tk|pi):(\d+)/);
+      const m = String(b.callback_data || '').match(/^(?:st|tm|dl|ty|v|dy|tk|pi|rf|rv):(\d+)/);
       if (m) return Number(m[1]);
     }
   }
@@ -887,6 +1231,11 @@ async function onCallback(cq, ctx) {
   if (action === 'mn') {
     await answer();
     return onMenu(ctx, message, a, b, c);
+  }
+  if (action === 'rd') {
+    await answer('Выбираю…');
+    const excludeId = Number(b) || null;
+    return sendRandomPick(ctx, message.chat.id, a, { excludeId, replaceMessage: excludeId ? message : null });
   }
   if (action === 'tq') {
     await answer(b === 'd' ? 'Записываю' : undefined);
@@ -915,6 +1264,12 @@ async function onCallback(cq, ctx) {
     case 'op':
       await answer();
       return sendCard(ctx, message.chat.id, item);
+    case 'rf':
+      await answer('Обновляю…');
+      return refreshCard(ctx, message, item);
+    case 'rv':
+      await answer('Смотрю, что внутри…');
+      return recognizeVideoCard(ctx, message, item, user);
     case 'pi': {
       if (item.poster_url) return answer('Картинка уже есть');
       await answer('Ищу картинку в интернете…');
@@ -968,16 +1323,25 @@ async function pick(ctx, { chatId, pid, choice, message, user }) {
     return say(ctx, chatId, 'Этот выбор устарел, напишите название ещё раз.');
   }
 
-  if (choice === 'web') return webSearchFromPending(ctx, chatId, pending, message);
+  if (choice === 'web') return webSearchFromPending(ctx, chatId, pending, message, user);
 
   let data = null;
   let imageUrls = [];
   if (choice === 'raw') {
     const extra = pending.extra || {};
-    data = {
-      type: pending.forced || 'other', title: pending.query, url: pending.url || null,
-      price: extra.price || null, meta: extra.store ? { site: extra.store } : {},
-    };
+    if (extra.clipFallback) {
+      data = { ...extra.clipFallback };
+    } else {
+      data = {
+        type: pending.forced || 'other',
+        title: pending.query,
+        url: pending.url || null,
+        price: extra.price || null,
+        poster_url: extra.poster_url || null,
+        source: extra.source || null,
+        meta: extra.meta ? { ...extra.meta } : (extra.store ? { site: extra.store } : {}),
+      };
+    }
     // Игры нет в Steam: оставим ссылку на поиск в Epic Games Store.
     if (data.type === 'game' && !data.url) {
       data.url = epicSearchUrl(data.title);
@@ -996,7 +1360,7 @@ async function pick(ctx, { chatId, pid, choice, message, user }) {
       // Страница магазина даёт картинку; название и цену берём из поиска (магазины часто прячут их от ботов).
       let page = await itemFromLink(ctx.env, c.data.url);
       // Если магазин вместо товара отдал заглушку (капча), её описание и картинку не берём.
-      if (!sameProduct(page.title, c.title)) page = { ...page, description: null, poster_url: null, price: null };
+      if (page.blocked || !sameProduct(page.title, c.title)) page = { ...page, description: null, poster_url: null, price: null };
       data = {
         ...page, type: 'purchase', title: c.title,
         price: c.data.price || page.price || pending.extra?.price || null,
@@ -1006,6 +1370,8 @@ async function pick(ctx, { chatId, pid, choice, message, user }) {
     if (data && pending.forced === 'anime') data.type = 'anime';
     if (!data) data = { type: c.type, title: c.title, year: c.year, meta: c.author ? { author: c.author } : {} };
   }
+
+  if (pending.extra?.note && !data.note) data.note = pending.extra.note;
 
   const who = user || { id: null, name: null };
   const cinema = pending.extra?.cinema;
@@ -1018,8 +1384,19 @@ async function pick(ctx, { chatId, pid, choice, message, user }) {
     await tg(ctx.env, 'sendChatAction', { chat_id: chatId, action: 'upload_photo' });
     item = await ensurePicture(ctx, item, { fileId: pending.extra?.fileId, urls: imageUrls });
   }
+
+  const replace = pending.extra?.replace;
+  if (replace?.id && replace.id !== item.id) {
+    await deleteItem(ctx.db, replace.id).catch(() => null);
+    await deleteImages(ctx.db, replace.id).catch(() => null);
+    if (replace.msgId) await tg(ctx.env, 'deleteMessage', { chat_id: chatId, message_id: replace.msgId }).catch(() => null);
+  }
+
   await removeChoices();
-  await sendCard(ctx, chatId, item, { header: duplicate ? 'Это уже есть на полке:' : '✅ Добавлено' });
+  const header = replace?.id
+    ? (duplicate ? 'Это уже есть на полке (видео убрал):' : '✅ Заменил видео на:')
+    : (duplicate ? 'Это уже есть на полке:' : '✅ Добавлено');
+  await sendCard(ctx, chatId, item, { header });
   // Идём в кино: сразу спросим сеанс.
   if (cinema) return askTicketDate(ctx, chatId, item);
   return null;

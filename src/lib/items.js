@@ -7,6 +7,7 @@ export const TYPES = {
   anime:    { one: 'Аниме',   icon: '🌸' },
   book:     { one: 'Книга',   icon: '📚' },
   game:     { one: 'Игра',    icon: '🎮' },
+  video:    { one: 'Видео',   icon: '▶️' },
   purchase: { one: 'Покупка', icon: '🛍️' },
   event:    { one: 'Событие', icon: '🎟️' },
   place:    { one: 'Место',   icon: '🍽️' },
@@ -15,8 +16,8 @@ export const TYPES = {
 
 export const STATUSES = ['want', 'in_progress', 'done'];
 
-const DONE = { movie: 'Посмотрено', series: 'Посмотрено', anime: 'Посмотрено', book: 'Прочитано', game: 'Пройдено', purchase: 'Куплено', event: 'Сходили', place: 'Были' };
-const PROGRESS = { movie: 'Смотрим', series: 'Смотрим', anime: 'Смотрим', book: 'Читаю', game: 'Играю', purchase: 'Выбираем', event: 'Есть билеты', place: 'Забронировали' };
+const DONE = { movie: 'Посмотрено', series: 'Посмотрено', anime: 'Посмотрено', book: 'Прочитано', game: 'Пройдено', video: 'Посмотрено', purchase: 'Куплено', event: 'Сходили', place: 'Были' };
+const PROGRESS = { movie: 'Смотрим', series: 'Смотрим', anime: 'Смотрим', book: 'Читаю', game: 'Играю', video: 'Смотрим', purchase: 'Выбираем', event: 'Есть билеты', place: 'Забронировали' };
 
 const MONTHS = ['января', 'февраля', 'марта', 'апреля', 'мая', 'июня', 'июля', 'августа', 'сентября', 'октября', 'ноября', 'декабря'];
 
@@ -143,6 +144,54 @@ export async function listItems(db, { type = null, status = null, limit = 15, of
   return results;
 }
 
+/** Поиск по полке (регистронезависимый для кириллицы и ё/е, по всем ключевым полям). */
+export async function searchItems(db, query, limit = 15) {
+  const norm = (s) => String(s || '').toLowerCase().replace(/ё/g, 'е');
+  const terms = norm(query).split(/\s+/).filter(Boolean);
+  if (!terms.length) return [];
+  const { results } = await db
+    .prepare('SELECT id, type, title, original_title, year, status, note, description, meta FROM items ORDER BY created_at DESC, id DESC LIMIT 2000')
+    .all();
+  const scored = [];
+  for (const it of results) {
+    const m = parseMeta(it.meta);
+    const primary = norm(`${it.title || ''} ${it.original_title || ''} ${m.author || ''}`);
+    const hay = `${primary} ${norm([it.note, it.description, m.venue, m.city, m.cuisine, m.site, ...(Array.isArray(m.genres) ? m.genres : [])].filter(Boolean).join(' '))}`;
+    if (!terms.every((t) => hay.includes(t))) continue;
+    const inPrimary = terms.every((t) => primary.includes(t)) ? 0 : 1;
+    scored.push({ it, score: inPrimary });
+  }
+  scored.sort((a, b) => a.score - b.score);
+  return scored.slice(0, limit).map((x) => x.it);
+}
+
+/** Сколько записей со статусом «Хочу» в каждой категории. */
+export async function wantTypeCounts(db) {
+  const { results } = await db
+    .prepare("SELECT type, COUNT(*) AS cnt FROM items WHERE status = 'want' GROUP BY type")
+    .all();
+  const counts = {};
+  for (const r of results) counts[r.type] = Number(r.cnt) || 0;
+  return counts;
+}
+
+/** Случайная запись из «Хочу» (опционально по категории, без повторения excludeId). */
+export async function pickRandomWant(db, { type = null, excludeId = null } = {}) {
+  const where = ["status = 'want'"];
+  const args = [];
+  if (type && type !== 'all' && TYPES[type]) { where.push('type = ?'); args.push(type); }
+  const { results } = await db
+    .prepare(`SELECT * FROM items WHERE ${where.join(' AND ')} LIMIT 500`)
+    .bind(...args)
+    .all();
+  if (!results.length) return { item: null, total: 0 };
+  const pool = excludeId && results.length > 1
+    ? results.filter((it) => it.id !== Number(excludeId))
+    : results;
+  const item = pool[Math.floor(Math.random() * pool.length)];
+  return { item, total: results.length };
+}
+
 /** Билеты (события и кино), ближайшие сверху; прошедшие не показываем. */
 export async function upcomingTickets(db, today = new Date().toISOString().slice(0, 10)) {
   const { results } = await db.prepare(
@@ -213,6 +262,10 @@ export function shortLine(item) {
   return `${t.icon} ${item.title}${year}`;
 }
 
+export function canRefresh(item) {
+  return Boolean(item?.url || /^(tmdb|gbooks|steam|youtube|link):/.test(item?.source || ''));
+}
+
 /** Текст карточки в HTML-разметке Telegram. */
 export function cardText(item, siteUrl, { header } = {}) {
   const t = TYPES[item.type] || TYPES.other;
@@ -238,6 +291,7 @@ export function cardText(item, siteUrl, { header } = {}) {
   if (m.runtime) details.push(`${m.runtime} мин`);
   if (m.pages) details.push(`${m.pages} стр.`);
   if (item.price) details.push(esc(item.price));
+  if (item.rating) details.push(`⭐ ${item.rating}/10`);
   if (m.tmdb_rating) details.push(`TMDB ${m.tmdb_rating}`);
   if (m.cuisine) details.push(esc(m.cuisine));
   if (m.place_rating) details.push(`★ ${esc(m.place_rating)}`);
@@ -248,19 +302,24 @@ export function cardText(item, siteUrl, { header } = {}) {
   if (item.note) lines.push('', `📝 ${esc(item.note)}`);
 
   const links = [];
-  const linkName = item.type === 'game' && m.site ? m.site : { purchase: 'магазин', event: 'билеты', place: 'сайт', game: 'магазин' }[item.type] || 'источник';
-  if (item.url) links.push(`<a href="${esc(item.url)}">${linkName}</a>`);
+  const linkName = (item.type === 'game' || item.type === 'video') && m.site
+    ? m.site
+    : { purchase: 'магазин', event: 'билеты', place: 'сайт', game: 'магазин', video: 'видео' }[item.type] || 'источник';
+  if (item.url) links.push(`<a href="${esc(item.url)}">${esc(linkName)}</a>`);
   if (m.maps_url) links.push(`<a href="${esc(m.maps_url)}">карта</a>`);
   const cal = calendarUrl(item, m);
   if (cal) links.push(`<a href="${esc(cal)}">в календарь</a>`);
-  if (siteUrl) links.push(`<a href="${esc(siteUrl)}">полка</a>`);
+  if (siteUrl) {
+    const itemUrl = item.id ? `${siteUrl.replace(/\/$/, '')}/#item=${item.id}` : siteUrl;
+    links.push(`<a href="${esc(itemUrl)}">полка</a>`);
+  }
   const by = item.added_by ? `добавил(а) ${esc(item.added_by)}` : '';
   lines.push('', [by, links.join(' · ')].filter(Boolean).join(' · '));
   return lines.join('\n');
 }
 
 /** Кнопки под карточкой. mode: 'main' | 'type' | 'confirm-delete' */
-export function cardKeyboard(item, mode = 'main') {
+export function cardKeyboard(item, mode = 'main', { randomType = null } = {}) {
   const id = item.id;
   if (mode === 'type') {
     const rows = [];
@@ -280,12 +339,17 @@ export function cardKeyboard(item, mode = 'main') {
     const label = statusLabel(item.type, s);
     return button(item.status === s ? `● ${label}` : label, `st:${id}:${s}`);
   });
-  const tools = [button('🏷 Тип', `tm:${id}`), button('🗑 Удалить', `dl:${id}`)];
+  const tools = [button('🏷 Тип', `tm:${id}`)];
+  if (canRefresh(item)) tools.push(button('🔄 Обновить', `rf:${id}`));
+  tools.push(button('🗑 Удалить', `dl:${id}`));
+
+  const rows = [statusRow, tools];
   if (canHaveTickets(item)) {
     const label = item.type === 'event' ? '📅 Дата билетов' : '🎫 Билеты в кино';
-    tools.splice(1, 0, button(label, `tk:${id}`));
+    rows.push([button(label, `tk:${id}`)]);
   }
-  const rows = [statusRow, tools];
+  if (item.type === 'video') rows.push([button('🔍 Распознать, что внутри', `rv:${id}`)]);
   if (!item.poster_url) rows.push([button('🖼 Найти картинку', `pi:${id}`)]);
+  if (randomType) rows.push([button('🎲 Другой вариант', `rd:${randomType}:${id}`)]);
   return { inline_keyboard: rows };
 }

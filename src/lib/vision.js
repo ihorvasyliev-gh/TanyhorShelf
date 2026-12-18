@@ -417,6 +417,43 @@ export async function searchProducts(env, query) {
   return res.error ? res : { results: normalizeProducts(res.raw) };
 }
 
+const URL_LOOKUP_TYPES = new Set(['movie', 'series', 'anime', 'book', 'game', 'video', 'purchase', 'event', 'place', 'other']);
+
+function urlLookupPrompt(url, hint) {
+  return `Two friends save links to a shared shelf (movies, series, books, games, videos, products to buy, events, places, other).
+A website blocked direct HTML fetching for this URL:
+URL: ${url}${hint ? `\nHint from URL or user: "${hint}"` : ''}
+Use web search to identify what exact page, product, video, game, book or article this URL points to.
+Reply with ONLY a JSON object, no prose:
+{"type":"movie|series|anime|book|game|video|purchase|event|place|other",
+ "title":"clean exact title without shop suffix like Amazon.ie",
+ "price":"for a product, price with currency if found, or empty",
+ "store":"site or shop name (e.g. amazon.ie, YouTube), or empty",
+ "description":"one or two concise sentences in Russian describing it, or empty",
+ "image":"direct image URL (.jpg/.png/.webp) seen on the page, or empty"}
+If you cannot identify what the URL is at all, return {"title":""}.`;
+}
+
+/** Разобрать заблокированную антиботом ссылку через веб-поиск Claude (по кнопке). */
+export async function lookupUrlWithClaude(env, { url, hint = '' }) {
+  const res = await searchLive(env, urlLookupPrompt(String(url).slice(0, 600), String(hint).slice(0, 300)), 'url-lookup');
+  if (res.error) return res;
+  const r = res.raw || {};
+  const clean = (v, n = 150) => String(v || '').replace(/\s+/g, ' ').trim().slice(0, n);
+  const title = clean(r.title);
+  if (!title) return { error: 'not-found' };
+  return {
+    result: {
+      type: URL_LOOKUP_TYPES.has(r.type) ? r.type : 'other',
+      title,
+      price: clean(r.price, 40) || null,
+      store: clean(r.store, 60) || null,
+      description: clean(r.description, 600) || null,
+      image: imageUrl(r.image),
+    },
+  };
+}
+
 /** «концерт Hozier в Дублине» → ближайшие события с датами. Нужен ANTHROPIC_API_KEY. */
 export async function searchEvents(env, query, today = new Date().toISOString().slice(0, 10)) {
   const res = await searchLive(env, eventsPrompt(String(query).slice(0, 500), today), 'events');

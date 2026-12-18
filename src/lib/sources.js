@@ -199,7 +199,10 @@ async function steamSearch(env, query, lang) {
 async function steamCover(id, header) {
   const tall = `${STEAM_CDN}/${id}/library_600x900.jpg`;
   const res = await fetch(tall, { method: 'HEAD' }).catch(() => null);
-  return res && res.ok && /^image\//.test(res.headers.get('content-type') || '') ? tall : (header || null);
+  if (res && res.ok && /^image\//.test(res.headers.get('content-type') || '')) {
+    return { url: tall, wide: false };
+  }
+  return { url: header || null, wide: Boolean(header) };
 }
 
 export async function steamDetails(env, id) {
@@ -211,7 +214,9 @@ export async function steamDetails(env, id) {
   if (!res || !res.ok) return null;
   const d = (await res.json().catch(() => null))?.[id]?.data;
   if (!d) return null;
+  const cover = await steamCover(id, d.header_image);
   const meta = { site: 'Steam', steam_id: Number(id) };
+  if (cover.wide) meta.poster_kind = 'wide';
   if (d.developers?.length) meta.author = d.developers.slice(0, 2).join(', ');
   if (d.genres?.length) meta.genres = d.genres.slice(0, 3).map((g) => g.description);
   const year = Number((String(d.release_date?.date || '').match(/\b(19|20)\d{2}\b/) || [])[0]) || null;
@@ -222,7 +227,7 @@ export async function steamDetails(env, id) {
     original_title: null,
     year,
     description: stripHtml(d.short_description) || null,
-    poster_url: await steamCover(id, d.header_image),
+    poster_url: cover.url,
     url: `https://store.steampowered.com/app/${id}/`,
     price: d.is_free ? 'Бесплатно' : d.price_overview?.final_formatted || null,
     meta,
@@ -327,14 +332,17 @@ export function parsePage(html, pageUrl) {
   };
 }
 
-export async function fetchPage(url) {
+const PAGE_UA = 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0 Safari/537.36 TanyhorShelf/1.0';
+
+export async function fetchPage(url, extraHeaders = {}) {
   try {
     const res = await fetch(url, {
       redirect: 'follow',
       headers: {
-        'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0 Safari/537.36 TanyhorShelf/1.0',
+        'User-Agent': PAGE_UA,
         'Accept': 'text/html,application/xhtml+xml',
         'Accept-Language': 'ru,uk;q=0.9,en;q=0.8',
+        ...extraHeaders,
       },
       cf: { cacheTtl: 300 },
     });
@@ -351,7 +359,301 @@ function hostOf(url) {
   try { return new URL(url).hostname.replace(/^www\./, ''); } catch { return ''; }
 }
 
-/** Ссылка → готовая запись (или null, если совсем ничего не вышло). */
+const compact = (o) => Object.fromEntries(Object.entries(o).filter(([, v]) => v != null && v !== ''));
+
+// ---------- YouTube (oEmbed + i.ytimg.com + опциональный YouTube Data API v3) ----------
+
+const YT_ID_RE = /^[A-Za-z0-9_-]{11}$/;
+const YT_HOST_RE = /^(?:(?:www|m|music)\.)?(?:youtube\.com|youtube-nocookie\.com)$|^youtu\.be$/i;
+const YT_TIME_RE = /^(?:\d+h)?(?:\d+m)?(?:\d+s?)?$/i;
+
+/** Разбирает любую ссылку на ролик YouTube → { id, isShort, url, watchUrl } или null. */
+export function parseYouTubeUrl(rawUrl) {
+  let u;
+  try { u = new URL(rawUrl); } catch { return null; }
+  const host = u.hostname.toLowerCase();
+  if (!YT_HOST_RE.test(host)) return null;
+
+  const parts = u.pathname.split('/').filter(Boolean);
+  let id = null;
+  let isShort = false;
+
+  if (host === 'youtu.be') {
+    id = parts[0] || null;
+  } else if (parts[0] === 'watch') {
+    id = u.searchParams.get('v');
+  } else if (parts[0] === 'shorts' && parts[1]) {
+    id = parts[1];
+    isShort = true;
+  } else if (['live', 'embed', 'v'].includes(parts[0]) && parts[1]) {
+    id = parts[1];
+  }
+
+  if (!id || !YT_ID_RE.test(id)) return null;
+
+  const rawT = (u.searchParams.get('t') || u.searchParams.get('start') || '').trim();
+  const ts = rawT && YT_TIME_RE.test(rawT) && !/^0+s?$/i.test(rawT) ? rawT : '';
+  const url = isShort
+    ? `https://www.youtube.com/shorts/${id}`
+    : `https://youtu.be/${id}${ts ? `?t=${encodeURIComponent(ts)}` : ''}`;
+
+  return { id, isShort, url, watchUrl: `https://www.youtube.com/watch?v=${id}` };
+}
+
+/** ISO 8601 длительность из YouTube Data API ('PT1H23M45S') → минуты (или null, если короче минуты). */
+export function parseIsoDuration(iso) {
+  const m = /^PT(?:(\d+)H)?(?:(\d+)M)?(?:(\d+)S)?$/i.exec(String(iso || ''));
+  if (!m) return null;
+  const totalSec = Number(m[1] || 0) * 3600 + Number(m[2] || 0) * 60 + Number(m[3] || 0);
+  return totalSec >= 30 ? Math.max(1, Math.round(totalSec / 60)) : null;
+}
+
+/** Лучшее доступное превью ролика с i.ytimg.com (не зависит от EU consent и HTML). */
+export async function youtubeBestThumb(id, fallback = null) {
+  for (const name of ['maxresdefault.jpg', 'sddefault.jpg', 'hqdefault.jpg']) {
+    const thumb = `https://i.ytimg.com/vi/${id}/${name}`;
+    const res = await fetch(thumb, { method: 'HEAD' }).catch(() => null);
+    if (res && res.ok && /^image\//.test(res.headers.get('content-type') || '')) return thumb;
+  }
+  return fallback || `https://i.ytimg.com/vi/${id}/hqdefault.jpg`;
+}
+
+async function youtubeOembed(env, watchUrl) {
+  const base = (env?.YOUTUBE_OEMBED_API || 'https://www.youtube.com/oembed').replace(/\/$/, '');
+  const url = `${base}?url=${encodeURIComponent(watchUrl)}&format=json`;
+  const res = await fetch(url, { headers: { Accept: 'application/json' } }).catch(() => null);
+  if (!res || !res.ok) return null;
+  const d = await res.json().catch(() => null);
+  if (!d?.title) return null;
+  return {
+    title: String(d.title).trim(),
+    channel: d.author_name ? String(d.author_name).trim() : null,
+    thumbnail: d.thumbnail_url || null,
+  };
+}
+
+async function youtubeApiDetails(env, id) {
+  if (!env?.YOUTUBE_API_KEY) return null;
+  const base = (env.YOUTUBE_DATA_API || 'https://www.googleapis.com/youtube/v3').replace(/\/$/, '');
+  const url = new URL(`${base}/videos`);
+  url.searchParams.set('part', 'snippet,contentDetails');
+  url.searchParams.set('id', id);
+  url.searchParams.set('key', env.YOUTUBE_API_KEY);
+  const res = await fetch(url, { headers: { Accept: 'application/json' } }).catch(() => null);
+  if (!res || !res.ok) return null;
+  const item = (await res.json().catch(() => null))?.items?.[0];
+  if (!item?.snippet?.title) return null;
+  const s = item.snippet;
+  const t = s.thumbnails || {};
+  return {
+    title: String(s.title).trim(),
+    channel: s.channelTitle ? String(s.channelTitle).trim() : null,
+    description: s.description ? String(s.description).trim() : null,
+    year: yearOf(s.publishedAt),
+    runtime: parseIsoDuration(item.contentDetails?.duration),
+    thumbnail: t.maxres?.url || t.standard?.url || t.high?.url || t.medium?.url || null,
+  };
+}
+
+function cleanYoutubeTitle(title) {
+  const cleaned = String(title || '').replace(/\s*-\s*YouTube\s*$/i, '').trim();
+  if (!cleaned || /^(youtube|before you continue.*|consent)$/i.test(cleaned)) return null;
+  return cleaned;
+}
+
+/** Карточка ролика YouTube: бесплатный oEmbed + HD-превью; с YOUTUBE_API_KEY ещё длительность, год и описание. */
+export async function youtubeDetails(env, input) {
+  const yt = typeof input === 'string' ? parseYouTubeUrl(input) : input;
+  if (!yt) return null;
+
+  const [oembed, api] = await Promise.all([
+    youtubeOembed(env, yt.watchUrl),
+    youtubeApiDetails(env, yt.id),
+  ]);
+
+  // Если владелец канала запретил встраивание (oEmbed вернул 401), а ключа API нет — пробуем HTML как запасной.
+  let page = null;
+  if (!api?.title && !oembed?.title) {
+    page = await fetchPage(yt.watchUrl, { Cookie: 'CONSENT=PENDING+999' });
+  }
+
+  const title = api?.title || oembed?.title || cleanYoutubeTitle(page?.title);
+  const channel = api?.channel || oembed?.channel || null;
+  const poster = api?.thumbnail || await youtubeBestThumb(yt.id, oembed?.thumbnail || page?.image || null);
+  const meta = compact({
+    author: channel,
+    site: 'YouTube',
+    youtube_id: yt.id,
+    runtime: api?.runtime || null,
+    poster_kind: yt.isShort ? null : 'wide',
+    ...(yt.isShort ? { is_short: true } : {}),
+  });
+
+  if (!title) {
+    return {
+      type: 'video',
+      title: 'YouTube',
+      original_title: null,
+      year: null,
+      description: null,
+      poster_url: poster,
+      url: yt.url,
+      meta,
+      source: `youtube:${yt.id}`,
+      blocked: true,
+      slug: null,
+    };
+  }
+
+  return {
+    type: 'video',
+    title,
+    original_title: null,
+    year: api?.year || null,
+    description: api?.description || (!isBlockedPage(page, yt.watchUrl) ? page?.description : null) || null,
+    poster_url: poster,
+    url: yt.url,
+    meta,
+    source: `youtube:${yt.id}`,
+  };
+}
+
+// ---------- TikTok (официальный oEmbed) ----------
+
+export function isTikTokUrl(url) {
+  return /^https?:\/\/(?:[\w-]+\.)*tiktok\.com\//i.test(String(url || ''));
+}
+
+export async function tiktokOembed(env, url) {
+  if (!isTikTokUrl(url)) return null;
+  let target = url;
+  if (/^https?:\/\/(?:vm|vt)\.tiktok\.com\/|tiktok\.com\/t\//i.test(url)) {
+    const hop = await fetch(url, { redirect: 'follow', headers: { 'User-Agent': PAGE_UA } }).catch(() => null);
+    if (hop?.url) target = hop.url;
+  }
+  const base = (env?.TIKTOK_OEMBED_API || 'https://www.tiktok.com/oembed').replace(/\/$/, '');
+  const res = await fetch(`${base}?url=${encodeURIComponent(target)}`, { headers: { Accept: 'application/json' } }).catch(() => null);
+  if (!res || !res.ok) return null;
+  const d = await res.json().catch(() => null);
+  if (!d?.title && !d?.thumbnail_url) return null;
+  return {
+    title: d.title ? String(d.title).trim() : null,
+    author: d.author_name ? String(d.author_name).trim() : null,
+    image: d.thumbnail_url || null,
+    siteName: 'TikTok',
+    url: target,
+  };
+}
+
+// ---------- нормализация ссылок и защита от капчи/заглушек ----------
+
+const TRACKING_PARAMS = new Set([
+  'si', 'igsh', 'igshid', 'fbclid', 'gclid', 'yclid', 'mc_cid', 'mc_eid',
+  'ref', 'ref_', 'sr', 'qid', 'dib', 'dib_tag', 'sprefix', 'crid', 'keywords',
+  'linkcode', 'tag', 'psc', 'feature', 'pp', 's', 't_id',
+]);
+
+/** Чистит трекинговые параметры ссылки для надёжной проверки дублей. */
+export function canonicalLinkUrl(rawUrl) {
+  try {
+    const u = new URL(rawUrl);
+    for (const key of [...u.searchParams.keys()]) {
+      const low = key.toLowerCase();
+      if (low.startsWith('utm_') || TRACKING_PARAMS.has(low)) u.searchParams.delete(key);
+    }
+    // Amazon: /Product-Name/dp/B09.../ref=sr_1_1 → /dp/B09...
+    const amazonAsin = /(^|\.)amazon\./i.test(u.hostname) && u.pathname.match(/\/(?:dp|gp\/product)\/([A-Z0-9]{10})/i);
+    if (amazonAsin) {
+      u.pathname = `/dp/${amazonAsin[1].toUpperCase()}`;
+      u.search = '';
+    } else {
+      u.pathname = u.pathname.replace(/\/ref=[^/]*\/?$/i, '');
+    }
+    u.hash = '';
+    return u.href;
+  } catch {
+    return String(rawUrl || '');
+  }
+}
+
+const BLOCKED_TITLE_RE = /^(?:just a moment|attention required|access denied|403\b|404\b|503\b|robot check|sorry!?\s*something went wrong|before you continue|verify you are human|are you a robot|security check|pardon our interruption|one moment,?\s*please|service unavailable|temporarily unavailable|sign in|log in|page not found|cloudflare|ddos-guard|captcha|blocked|error|youtube|tiktok|instagram|twitter|x|facebook)(?:[\s.!…|:-]*(?:cloudflare|amazon\.[a-z.]+|youtube|instagram|tiktok))?$/i;
+const AMAZON_STUB_RE = /^amazon\.[a-z.]+(?:\s*[:—-]\s*(?:spend less\.?\s*smile more\.?|online shopping.*|sign[- ]?in))?$/i;
+
+/** Похожа ли скачанная страница на капчу, антибот-заглушку или пустой ответ. */
+export function isBlockedPage(page, url) {
+  if (!page || !page.title) return true;
+  const title = page.title.trim();
+  if (!title) return true;
+  const host = hostOf(url).toLowerCase();
+  const low = title.toLowerCase().replace(/^www\./, '');
+  if (low === host || low === host.replace(/\.[a-z.]+$/, '')) return true;
+  const cleanTitle = title.replace(/[.!?…\s]+$/g, '');
+  if (BLOCKED_TITLE_RE.test(cleanTitle)) return true;
+  if (AMAZON_STUB_RE.test(title) && !page.price) return true;
+  return false;
+}
+
+const GENERIC_SEGMENTS = new Set([
+  'index', 'watch', 'product', 'products', 'item', 'items', 'p', 'dp', 'gp', 's',
+  'shop', 'store', 'catalog', 'category', 'en', 'ru', 'uk', 'ie', 'us', 'de', 'fr',
+  'video', 'videos', 'reel', 'reels', 'shorts', 'article', 'post', 'blog', 'page', 'buy', 'ref',
+]);
+
+/** Достаёт читаемое название из URL-слага, если сайт не отдал HTML (Amazon, IKEA и т.д.). */
+export function titleFromUrlSlug(rawUrl) {
+  let u;
+  try { u = new URL(rawUrl); } catch { return null; }
+  const segments = u.pathname.split('/').filter(Boolean).map((s) => {
+    try { return decodeURIComponent(s); } catch { return s; }
+  });
+
+  // Amazon: /Product-Name/dp/B09XS7JWHH → берём сегмент прямо перед dp/gp.
+  const dpIdx = segments.findIndex((s) => s.toLowerCase() === 'dp' || s.toLowerCase() === 'gp');
+  let raw = dpIdx > 0 ? segments[dpIdx - 1] : null;
+
+  if (!raw) {
+    const candidates = segments
+      .map((s) => s.replace(/\.(html?|php|aspx?)$/i, ''))
+      .filter((s) => {
+        const low = s.toLowerCase();
+        if (!s || GENERIC_SEGMENTS.has(low) || /^ref=/i.test(s)) return false;
+        // Отбрасываем чистые ID, ASIN и короткие коды (B09XS7JWHH, 123456, hvuYbXEa_K4).
+        if (/^[A-Z0-9]{8,12}$/.test(s) || /^\d+$/.test(s)) return false;
+        return /[-_+ ]/.test(s) || (s.length >= 6 && /\p{L}{4,}/u.test(s));
+      });
+    raw = candidates.sort((a, b) => b.length - a.length)[0] || null;
+  }
+  if (!raw) return null;
+
+  let cleaned = raw
+    .replace(/\.(html?|php|aspx?)$/i, '')
+    .replace(/^\d+[-_]+/, '')
+    .replace(/[-_]+(?:[a-z]?\d{5,}|[0-9a-f]{8,})$/i, '')
+    .replace(/[-_+]+/g, ' ')
+    .replace(/\s+/g, ' ')
+    .trim();
+
+  if (cleaned.length < 3 || !/\p{L}{2,}/u.test(cleaned)) return null;
+  if (cleaned === cleaned.toLowerCase()) {
+    cleaned = cleaned.charAt(0).toUpperCase() + cleaned.slice(1);
+  }
+  return cleaned.slice(0, 120);
+}
+
+const SHOP_HOST_RE = /(^|\.)(amazon\.|ikea\.|currys\.|harveynorman\.|argos\.|thomann\.|zara\.|hm\.|nike\.|adidas\.|etsy\.|ebay\.|rozetka\.|allegro\.|apple\.com|lego\.com|decathlon\.|jysk\.|did\.ie|powercity\.ie|brownthomas\.|arnotts\.|boots\.|sephora\.)/i;
+
+function cleanShopTitle(title, host) {
+  if (!title) return title;
+  if (/(^|\.)amazon\./i.test(host)) {
+    return title
+      .replace(/^Amazon\.[a-z.]+\s*[:—-]\s*/i, '')
+      .replace(/\s*[:—|-]\s*Amazon\.[a-z.]+.*$/i, '')
+      .trim() || title;
+  }
+  return title;
+}
+
+/** Ссылка → готовая запись (или объект с blocked: true, если сайт не отдал страницу). */
 export async function itemFromLink(env, url) {
   const imdb = url.match(/imdb\.com\/(?:[a-z]{2}\/)?title\/(tt\d+)/i);
   if (imdb) {
@@ -368,19 +670,67 @@ export async function itemFromLink(env, url) {
     const found = await bookDetails(env, gbook[1]);
     if (found) return found;
   }
+  const steam = url.match(/store\.steampowered\.com\/app\/(\d+)/i);
+  if (steam) {
+    const found = await steamDetails(env, steam[1]);
+    if (found) return found;
+  }
+  const yt = parseYouTubeUrl(url);
+  if (yt) {
+    const found = await youtubeDetails(env, yt);
+    if (found) return found;
+  }
+  if (isTikTokUrl(url)) {
+    const tt = await tiktokOembed(env, url);
+    if (tt?.title) {
+      return {
+        type: 'video',
+        title: tt.title,
+        original_title: null,
+        year: null,
+        description: null,
+        poster_url: tt.image || null,
+        url: tt.url || url,
+        price: null,
+        meta: compact({ author: tt.author, site: 'TikTok' }),
+        source: `link:${canonicalLinkUrl(tt.url || url).slice(0, 500)}`,
+      };
+    }
+  }
 
   const page = await fetchPage(url);
   const host = hostOf(url);
+  const source = `link:${canonicalLinkUrl(url).slice(0, 500)}`;
+
+  if (isBlockedPage(page, url)) {
+    const slug = titleFromUrlSlug(url);
+    return {
+      type: SHOP_HOST_RE.test(host) ? 'purchase' : 'other',
+      title: slug || host || url,
+      original_title: null,
+      year: null,
+      description: null,
+      poster_url: null,
+      url,
+      price: null,
+      meta: { site: host },
+      source,
+      blocked: true,
+      slug,
+    };
+  }
+
+  const title = cleanShopTitle(page.title, host);
   return {
-    type: page?.isProduct ? 'purchase' : 'other',
-    title: page?.title || host || url,
+    type: page.isProduct || SHOP_HOST_RE.test(host) ? 'purchase' : 'other',
+    title: title || host || url,
     original_title: null,
     year: null,
-    description: page?.description || null,
-    poster_url: page?.image || null,
+    description: page.description || null,
+    poster_url: page.image || null,
     url,
-    price: page?.price || null,
-    meta: page?.siteName ? { site: page.siteName } : { site: host },
-    source: `link:${url.slice(0, 500)}`,
+    price: page.price || null,
+    meta: page.siteName ? { site: page.siteName } : { site: host },
+    source,
   };
 }

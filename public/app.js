@@ -7,6 +7,7 @@ const TYPES = {
   anime:    { label: 'Аниме',   one: 'Аниме',   icon: '🌸' },
   book:     { label: 'Книги',   one: 'Книга',   icon: '📚' },
   game:     { label: 'Игры',    one: 'Игра',    icon: '🎮' },
+  video:    { label: 'Видео',   one: 'Видео',   icon: '▶️' },
   purchase: { label: 'Покупки', one: 'Покупка', icon: '🛍️' },
   event:    { label: 'События', one: 'Событие', icon: '🎟️' },
   place:    { label: 'Места',   one: 'Место',   icon: '🍽️' },
@@ -19,22 +20,28 @@ const STATUSES = {
   done:        { label: 'Готово' },
 };
 
+const SORTS = [
+  ['newest', 'Новые'],
+  ['rating', 'По оценке'],
+  ['year', 'По году'],
+];
+
 // Для разных типов «готово» звучит по-разному.
 const DONE_LABEL = {
   movie: 'Посмотрено', series: 'Посмотрено', anime: 'Посмотрено',
-  book: 'Прочитано', game: 'Пройдено', purchase: 'Куплено',
+  book: 'Прочитано', game: 'Пройдено', video: 'Посмотрено', purchase: 'Куплено',
   event: 'Сходили', place: 'Были',
 };
 const PROGRESS_LABEL = {
   movie: 'Смотрим', series: 'Смотрим', anime: 'Смотрим',
-  book: 'Читаю', game: 'Играю', purchase: 'Выбираем',
+  book: 'Читаю', game: 'Играю', video: 'Смотрим', purchase: 'Выбираем',
   event: 'Есть билеты', place: 'Забронировали',
 };
 
 const MONTHS = ['января', 'февраля', 'марта', 'апреля', 'мая', 'июня', 'июля', 'августа', 'сентября', 'октября', 'ноября', 'декабря'];
-const today = new Date().toISOString().slice(0, 10);
+const today = new Intl.DateTimeFormat('en-CA', { timeZone: 'Europe/Dublin' }).format(new Date());
 
-const state = { items: [], type: 'all', status: 'all', who: 'all', q: '' };
+const state = { items: [], type: 'all', status: 'all', who: 'all', sort: 'newest', q: '', itemId: null };
 
 const $ = (sel) => document.querySelector(sel);
 const grid = $('#grid');
@@ -53,8 +60,18 @@ async function init() {
     state.q = e.target.value.trim();
     render();
   });
-  window.addEventListener('hashchange', () => { readHash(); render(); });
+  window.addEventListener('hashchange', () => {
+    readHash();
+    render();
+    syncModalFromHash();
+  });
   dialog.addEventListener('click', (e) => { if (e.target === dialog) dialog.close(); });
+  dialog.addEventListener('close', () => {
+    if (state.itemId) {
+      state.itemId = null;
+      writeHash();
+    }
+  });
 
   try {
     const res = await fetch('/api/items', { headers: { Accept: 'application/json' } });
@@ -66,6 +83,7 @@ async function init() {
     return;
   }
   render();
+  syncModalFromHash();
 }
 
 function readHash() {
@@ -73,7 +91,11 @@ function readHash() {
   state.type = p.get('type') || 'all';
   state.status = p.get('status') || 'all';
   state.who = p.get('who') || 'all';
+  const s = p.get('sort') || 'newest';
+  state.sort = SORTS.some(([k]) => k === s) ? s : 'newest';
   state.q = p.get('q') || state.q || '';
+  const id = Number(p.get('item'));
+  state.itemId = Number.isInteger(id) && id > 0 ? id : null;
 }
 
 function writeHash() {
@@ -81,18 +103,47 @@ function writeHash() {
   if (state.type !== 'all') p.set('type', state.type);
   if (state.status !== 'all') p.set('status', state.status);
   if (state.who !== 'all') p.set('who', state.who);
+  if (state.sort !== 'newest') p.set('sort', state.sort);
+  if (state.itemId) p.set('item', String(state.itemId));
   const next = p.toString();
   if (next !== location.hash.slice(1)) history.replaceState(null, '', next ? `#${next}` : location.pathname);
 }
 
+function syncModalFromHash() {
+  if (!state.itemId) {
+    if (dialog.open) dialog.close();
+    return;
+  }
+  const found = state.items.find((i) => i.id === state.itemId);
+  if (found) openDetails(found, { fromHash: true });
+}
+
+const normSearch = (s) => String(s || '').toLowerCase().replace(/ё/g, 'е');
+
+function hasUpcomingTicket(item) {
+  const td = (item.meta || {}).ticket_date;
+  return Boolean(td && td >= today);
+}
+
 function matches(item, { skip } = {}) {
-  if (skip !== 'type' && state.type !== 'all' && item.type !== state.type) return false;
+  if (skip !== 'type' && state.type !== 'all') {
+    if (state.type === 'tickets') {
+      if (!hasUpcomingTicket(item)) return false;
+    } else if (item.type !== state.type) {
+      return false;
+    }
+  }
   if (skip !== 'status' && state.status !== 'all' && item.status !== state.status) return false;
   if (skip !== 'who' && state.who !== 'all' && (item.added_by || '') !== state.who) return false;
   if (state.q) {
     const m = item.meta || {};
-    const hay = `${item.title || ''} ${item.original_title || ''} ${m.author || ''} ${m.venue || ''} ${m.city || ''} ${m.cuisine || ''}`.toLowerCase();
-    if (!hay.includes(state.q.toLowerCase())) return false;
+    const hay = normSearch([
+      item.title, item.original_title, item.note, item.description,
+      m.author, m.venue, m.city, m.cuisine, m.site,
+      ...(Array.isArray(m.genres) ? m.genres : []),
+    ].filter(Boolean).join(' '));
+    const terms = normSearch(state.q).split(/\s+/).filter(Boolean);
+    if (!terms.every((t) => hay.includes(t))) return false;
   }
   return true;
 }
@@ -107,10 +158,20 @@ function render() {
   const whoEl = $('#who-filter');
   whoEl.hidden = people.length < 2;
   renderSegmented('#who-filter', 'who', [['all', 'Оба'], ...people.map((p) => [p, p])]);
+  renderSegmented('#sort-filter', 'sort', SORTS);
 
   const visible = state.items.filter((i) => matches(i));
-  // События: ближайшие сверху, прошедшие в конце.
-  if (state.type === 'event') visible.sort(byEventDate);
+  if (state.sort === 'rating') {
+    visible.sort((a, b) => (b.rating || 0) - (a.rating || 0) || ((b.meta?.tmdb_rating || 0) - (a.meta?.tmdb_rating || 0)));
+  } else if (state.sort === 'year') {
+    visible.sort((a, b) => (b.year || 0) - (a.year || 0));
+  } else if (state.type === 'tickets') {
+    visible.sort(byTicketDate);
+  } else if (state.type === 'event') {
+    visible.sort(byEventDate);
+  }
+
+  grid.classList.toggle('grid--video', state.type === 'video');
   grid.replaceChildren(...visible.map(renderCard));
 
   if (!state.items.length) {
@@ -127,11 +188,16 @@ function render() {
 
 function renderTypeChips() {
   const counts = {};
+  let ticketCount = 0;
   for (const item of state.items) {
-    if (matches(item, { skip: 'type' })) counts[item.type] = (counts[item.type] || 0) + 1;
+    if (matches(item, { skip: 'type' })) {
+      counts[item.type] = (counts[item.type] || 0) + 1;
+      if (hasUpcomingTicket(item)) ticketCount += 1;
+    }
   }
   const total = Object.values(counts).reduce((a, b) => a + b, 0);
   const entries = [['all', 'Всё', '', total]];
+  if (ticketCount || state.type === 'tickets') entries.push(['tickets', 'Билеты', '🎫', ticketCount]);
   for (const [key, t] of Object.entries(TYPES)) {
     if (counts[key] || state.type === key) entries.push([key, t.label, t.icon, counts[key] || 0]);
   }
@@ -140,7 +206,7 @@ function renderTypeChips() {
   el.replaceChildren(...entries.map(([key, label, icon, count]) => {
     const b = document.createElement('button');
     b.type = 'button';
-    b.className = 'chip';
+    b.className = key === 'tickets' ? 'chip chip--tickets' : 'chip';
     b.setAttribute('aria-pressed', String(state.type === key));
     if (icon) {
       const i = document.createElement('span');
@@ -183,6 +249,14 @@ function eventDate(item) {
 
 function isPast(item) {
   return item.type === 'event' && eventDate(item) !== '' && eventDate(item) < today;
+}
+
+function byTicketDate(a, b) {
+  const key = (it) => {
+    const m = it.meta || {};
+    return `${m.ticket_date || '9999'} ${m.ticket_time || '99:99'}`;
+  };
+  return key(a).localeCompare(key(b));
 }
 
 function byEventDate(a, b) {
@@ -242,10 +316,12 @@ function renderCard(item) {
   if (isPast(item)) node.classList.add('card--past');
 
   fillPoster(node.querySelector('.card__poster'), item, type);
+  const badges = node.querySelector('.card__badges');
   node.querySelector('.badge--type').textContent = `${type.icon} ${type.one}`;
   const st = node.querySelector('.badge--status');
   st.textContent = statusLabel(item);
   st.dataset.status = item.status;
+  if (item.rating) badges.append(el('span', 'badge badge--rating', `★ ${item.rating}`));
   node.querySelector('.card__title').textContent = item.title;
   node.querySelector('.card__sub').textContent = subtitle(item);
 
@@ -257,19 +333,45 @@ function renderCard(item) {
   return node;
 }
 
+function isWidePoster(item) {
+  const m = item.meta || {};
+  return m.poster_kind === 'wide' || m.poster_kind === 'screenshot' || (item.type === 'video' && !m.is_short);
+}
+
+function applyWideFrame(container, img, url) {
+  if (container.classList.contains('card__poster--wide')) return;
+  container.classList.add('card__poster--wide');
+  img.classList.add('poster-fg');
+  const bg = document.createElement('img');
+  bg.className = 'poster-bg';
+  bg.src = url;
+  bg.alt = '';
+  bg.setAttribute('aria-hidden', 'true');
+  bg.loading = 'lazy';
+  bg.decoding = 'async';
+  bg.referrerPolicy = 'no-referrer';
+  container.prepend(bg);
+}
+
 function fillPoster(el, item, type) {
   const url = safeUrl(item.poster_url);
   if (url) {
-    // Скриншот товара целиком: вписываем, а не обрезаем.
-    if ((item.meta || {}).poster_kind === 'screenshot') el.classList.add('poster--contain');
     const img = document.createElement('img');
     img.src = url;
     img.alt = '';
     img.loading = 'lazy';
     img.decoding = 'async';
     img.referrerPolicy = 'no-referrer';
-    img.addEventListener('error', () => { img.remove(); placeholder(el, item, type); });
+    img.addEventListener('load', () => {
+      if (img.naturalWidth > img.naturalHeight * 1.15) applyWideFrame(el, img, url);
+    });
+    img.addEventListener('error', () => {
+      el.classList.remove('card__poster--wide');
+      el.replaceChildren();
+      placeholder(el, item, type);
+    });
     el.append(img);
+    if (isWidePoster(item)) applyWideFrame(el, img, url);
   } else {
     placeholder(el, item, type);
   }
@@ -284,12 +386,13 @@ function placeholder(el, item, type) {
   el.append(icon);
 }
 
-function openDetails(item) {
+function openDetails(item, { fromHash = false } = {}) {
   const type = TYPES[item.type] || TYPES.other;
   const m = item.meta || {};
   const frag = document.createDocumentFragment();
 
-  const head = el('div', 'details__head');
+  const isWideVideo = item.type === 'video' && !m.is_short && Boolean(safeUrl(item.poster_url));
+  const head = el('div', isWideVideo ? 'details__head details__head--wide' : 'details__head');
   const poster = el('div', 'details__poster');
   fillPoster(poster, item, type);
   head.append(poster);
@@ -300,6 +403,7 @@ function openDetails(item) {
   const st = el('span', 'badge badge--status', statusLabel(item));
   st.dataset.status = item.status;
   badges.append(st);
+  if (item.rating) badges.append(el('span', 'badge badge--rating', `★ ${item.rating}/10`));
   info.append(badges);
   info.append(el('h2', 'details__title', item.title));
   if (item.original_title && item.original_title !== item.title) {
@@ -315,7 +419,6 @@ function openDetails(item) {
     if (range) info.append(el('p', 'details__genres', `Идёт: ${range}`));
   }
   if (isPast(item)) info.append(el('p', 'details__genres', 'Уже прошло'));
-  if (item.rating) info.append(el('p', 'details__rating', `Оценка: ${item.rating}/10`));
   head.append(info);
   frag.append(head);
 
@@ -339,14 +442,19 @@ function openDetails(item) {
     a.rel = 'noopener noreferrer';
     buttons.append(a);
   };
-  const LINK_TEXT = { purchase: 'Открыть в магазине', event: 'Билеты', place: 'Сайт' };
+  const LINK_TEXT = { purchase: 'Открыть в магазине', event: 'Билеты', place: 'Сайт', video: 'Открыть видео' };
   if (m.maps_url) addLink(m.maps_url, 'На карте', item.url ? 'btn btn--ghost' : 'btn');
-  addLink(item.url, item.type === 'game' && m.site ? `Открыть в ${m.site}` : LINK_TEXT[item.type] || 'Открыть ссылку');
+  const btnText = (item.type === 'game' || item.type === 'video') && m.site
+    ? `Открыть в ${m.site}`
+    : LINK_TEXT[item.type] || 'Открыть ссылку';
+  addLink(item.url, btnText);
   if (buttons.childElementCount) foot.append(buttons);
   frag.append(foot);
 
   detailsBody.replaceChildren(frag);
-  dialog.showModal();
+  state.itemId = item.id;
+  if (!fromHash) writeHash();
+  if (!dialog.open) dialog.showModal();
 }
 
 // ---------- helpers ----------

@@ -2,7 +2,7 @@
 // скриншот, который прислали боту, картинка со страницы (og:image), Википедия.
 // Поиск через Claude стоит несколько центов, поэтому только по кнопке.
 import { downloadTelegramFile, downloadImage, findImageWithClaude } from './vision.js';
-import { fetchPage } from './sources.js';
+import { fetchPage, parseYouTubeUrl, youtubeBestThumb } from './sources.js';
 import { parseMeta, updateItem } from './items.js';
 
 const MAX_BYTES = 1_500_000; // строка D1 до 2 МБ
@@ -48,7 +48,8 @@ async function wikiImage(title) {
 async function attach(ctx, item, img, { source, kind }) {
   const id = await saveImage(ctx.db, item.id, img, source);
   const base = (ctx.siteUrl || '').replace(/\/$/, '');
-  const meta = { ...parseMeta(item.meta), poster_kind: kind };
+  const prev = parseMeta(item.meta);
+  const meta = { ...prev, poster_kind: prev.poster_kind || kind };
   return updateItem(ctx.db, item.id, { poster_url: `${base}/img/${id}`, meta: JSON.stringify(meta) });
 }
 
@@ -63,6 +64,12 @@ export async function ensurePicture(ctx, item, { fileId = null, urls = [] } = {}
     for (const url of urls) {
       const img = await downloadImage(url);
       if (okImage(img)) return await attach(ctx, item, img, { source: url, kind: 'web' });
+    }
+    const ytId = parseMeta(item.meta).youtube_id || (item.url ? parseYouTubeUrl(item.url)?.id : null);
+    if (ytId) {
+      const thumb = await youtubeBestThumb(ytId);
+      const img = thumb ? await downloadImage(thumb) : null;
+      if (okImage(img)) return await attach(ctx, item, img, { source: thumb, kind: 'wide' });
     }
     if (item.url) {
       const page = await fetchPage(item.url);

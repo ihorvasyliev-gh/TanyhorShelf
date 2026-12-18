@@ -45,8 +45,10 @@ export async function onRequestGet({ request, env }) {
   await tg(env, 'setMyCommands', {
     commands: [
       { command: 'menu', description: '📋 Полка по категориям' },
+      { command: 'random', description: '🎲 Что выбрать из «Хочу»' },
+      { command: 'find', description: '🔎 Поиск по полке (/find дюна)' },
       { command: 'tickets', description: '🎫 Наши билеты' },
-      { command: 'list', description: 'Последние записи (можно: /list книги)' },
+      { command: 'list', description: 'Последние записи (можно: /list видео)' },
       { command: 'pictures', description: '🖼 Найти картинки, где их нет' },
       { command: 'help', description: 'Как пользоваться' },
       { command: 'id', description: 'Мой Telegram ID' },
