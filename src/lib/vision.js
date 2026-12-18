@@ -33,7 +33,7 @@ const SCHEMA = {
           year: { type: 'integer', description: 'Release year, 0 if unknown' },
           author: { type: 'string', description: 'Book author, empty if not a book' },
           price: { type: 'string', description: 'For a product: the price exactly as shown, with currency; else empty' },
-          store: { type: 'string', description: 'For a product: shop domain if recognizable, like amazon.co.uk; else empty' },
+          store: { type: 'string', description: 'For a product: shop domain if recognizable; Amazon is amazon.ie unless another Amazon domain is visible; else empty' },
         },
         required: ['type', 'title', 'original_title', 'year', 'author', 'price', 'store'],
         additionalProperties: false,
@@ -49,7 +49,7 @@ const SCHEMA = {
 const GUESS_FORMAT = `Reply with ONLY a JSON object, no prose:
 {"candidates":[{"type":"movie|series|anime|book|game|purchase|event|place|unknown","title":"exact title",
   "original_title":"original or English title, or empty","year":release year or 0,"author":"book author or empty",
-  "price":"for a product, the price as shown with currency, or empty","store":"for a product, shop domain like amazon.co.uk, or empty"}],
+  "price":"for a product, the price as shown with currency, or empty","store":"for a product, shop domain like amazon.ie (Amazon is amazon.ie unless another Amazon domain is visible), or empty"}],
  "confidence":number from 0 to 1 for the first candidate,
  "visible_text":"short summary of the text visible in the image, or empty"}
 Put the most likely candidate first and add other plausible ones, up to 5 in total.
@@ -111,6 +111,13 @@ export function parseVisionJson(raw) {
   }
 }
 
+/** Amazon по умолчанию ирландский: другой домен оставляем, только если он виден на скрине. */
+function amazonDefault(store, visible) {
+  if (!/^(www\.)?amazon\./.test(store || '')) return store;
+  const domain = store.replace(/^www\./, '');
+  return String(visible || '').toLowerCase().includes(domain) ? domain : 'amazon.ie';
+}
+
 function normalize(result) {
   if (!result) return null;
   const clean = (v) => String(v || '').replace(/\s+/g, ' ').trim().slice(0, 150);
@@ -127,7 +134,7 @@ function normalize(result) {
       year: toYear(c?.year),
       author: clean(c?.author) || null,
       price: clean(c?.price).slice(0, 40) || null,
-      store: clean(c?.store).toLowerCase().replace(/^https?:\/\//, '').replace(/\/.*$/, '').slice(0, 60) || null,
+      store: amazonDefault(clean(c?.store).toLowerCase().replace(/^https?:\/\//, '').replace(/\/.*$/, '').slice(0, 60), result?.visible_text) || null,
     }));
   } else {
     // Старый формат (Workers AI): одно название и альтернативы того же типа.
@@ -352,7 +359,7 @@ async function searchLive(env, prompt, label) {
 function productsPrompt(query) {
   return `Two friends keep a shared wishlist. They want to buy this product:
 "${query}"
-Use web search to find pages where this exact product can be bought, preferably in Ireland or the EU (Amazon, the brand's own shop, big retailers).
+Use web search to find pages where this exact product can be bought, in Ireland: amazon.ie first, then the brand's own shop and big Irish or EU retailers that deliver to Ireland.
 Reply with ONLY a JSON object, no prose:
 {"products":[{"title":"product name as on the page","store":"shop name","url":"direct product page URL","price":"price with currency as on the page, or empty"}]}
 At most 5, best match first. Only real product pages, no search result pages.`;
