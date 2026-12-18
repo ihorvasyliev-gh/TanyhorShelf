@@ -458,7 +458,7 @@ function openDetails(item, { fromHash = false } = {}) {
   addLink(item.url, btnText);
   if (WATCH_TYPES.has(item.type)) {
     const q = item.original_title || item.title;
-    addLink(m.watch?.link || `https://www.justwatch.com/ie/search?q=${encodeURIComponent(q)}`, 'Где посмотреть', 'btn btn--ghost');
+    addLink(m.watch_url || m.watch?.link || `https://www.justwatch.com/ie/search?q=${encodeURIComponent(q)}`, 'Где посмотреть', 'btn btn--ghost');
   }
   if (buttons.childElementCount) foot.append(buttons);
   frag.append(foot);

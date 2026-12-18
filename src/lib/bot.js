@@ -13,6 +13,7 @@ import {
   searchItems, wantTypeCounts, pickRandomWant,
   savePending, loadPending, cardText, cardKeyboard, shortLine, formatDate, eventLine,
   parseMeta, ticketLine, updatePending, deletePending, findTicketQuestion, upcomingTickets,
+  canWatch, findWatchQuestion,
 } from './items.js';
 import { parseTicketDate, looksLikeDate } from './dates.js';
 import { ensurePicture, findPictureOnline, pictureFromPhoto, deleteImages } from './pictures.js';
@@ -192,6 +193,18 @@ async function onMessage(msg, ctx) {
   const repliedId = itemIdFromMarkup(msg.reply_to_message?.reply_markup);
   if (repliedId && msg.photo?.length) return onPhotoForCard(ctx, chatId, repliedId, msg.photo[msg.photo.length - 1].file_id);
   if (repliedId && text) return onReplyToCard(ctx, chatId, repliedId, text);
+
+  // Ответ на вопрос «пришлите ссылку, где смотреть».
+  const watchLink = text && !text.startsWith('/') ? text.match(URL_RE) : null;
+  if (watchLink) {
+    const q = await findWatchQuestion(ctx.db, chatId);
+    if (q) {
+      await deletePending(ctx.db, q.id);
+      if (q.msgId) await tg(ctx.env, 'deleteMessage', { chat_id: chatId, message_id: q.msgId }).catch(() => null);
+      const item = await getItem(ctx.db, q.watchFor);
+      if (item) return saveWatchLink(ctx, chatId, item, watchLink[0]);
+    }
+  }
 
   // Ответ на вопрос «на какую дату билеты?».
   if (text && !text.startsWith('/')) {
@@ -1162,12 +1175,56 @@ async function onReplyToCard(ctx, chatId, itemId, text) {
     const updated = await updateItem(ctx.db, itemId, { rating: Number(rating[1]) });
     return say(ctx, chatId, `⭐ Оценка ${updated.rating}/10 для «${esc(updated.title)}»`);
   }
+  // Ссылка ответом на карточку фильма или сериала — это своя ссылка «где смотреть».
+  const link = text.match(URL_RE);
+  if (link && canWatch(item) && text.replace(link[0], '').trim() === '') {
+    return saveWatchLink(ctx, chatId, item, link[0]);
+  }
   if (text === '-' || text === '—') {
     await updateItem(ctx.db, itemId, { note: null });
     return say(ctx, chatId, `Заметка для «${esc(item.title)}» удалена.`);
   }
   const updated = await updateItem(ctx.db, itemId, { note: trimTo(text, 500) });
   return say(ctx, chatId, `📝 Заметка сохранена для «${esc(updated.title)}»`);
+}
+
+// ---------- своя ссылка «где смотреть» ----------
+
+async function askWatchLink(ctx, chatId, item) {
+  const m = parseMeta(item.meta);
+  const pid = await savePending(ctx.db, chatId, { watchFor: item.id });
+  const lines = [`📺 Где смотреть <b>${esc(item.title)}</b>?`];
+  if (m.watch?.stream?.length) lines.push(`Сейчас: ${esc(m.watch.stream.join(', '))}`);
+  if (m.watch_url) lines.push(`Своя ссылка: ${esc(m.watch_url)}`);
+  lines.push('', 'Пришлите ссылку, и кнопка «Где посмотреть» будет вести на неё.');
+  const rows = [];
+  if (m.watch_url) rows.push([button('🗑 Убрать свою ссылку', `wq:${pid}:rm`)]);
+  rows.push([button('Отмена', `wq:${pid}:x`)]);
+  const res = await say(ctx, chatId, lines.join('\n'), { reply_markup: { inline_keyboard: rows } });
+  if (res?.result?.message_id) await updatePending(ctx.db, pid, { watchFor: item.id, msgId: res.result.message_id });
+  return res;
+}
+
+async function onWatchChoice(ctx, message, pid, choice) {
+  const chatId = message.chat.id;
+  const pending = await loadPending(ctx.db, pid);
+  await deletePending(ctx.db, pid);
+  await tg(ctx.env, 'deleteMessage', { chat_id: chatId, message_id: message.message_id }).catch(() => null);
+  if (choice !== 'rm' || !pending?.watchFor) return null;
+  const item = await getItem(ctx.db, pending.watchFor);
+  if (!item) return null;
+  const meta = parseMeta(item.meta);
+  delete meta.watch_url;
+  const updated = await updateItem(ctx.db, item.id, { meta: JSON.stringify(meta) });
+  return sendCard(ctx, chatId, updated, { header: '📺 Своя ссылка убрана' });
+}
+
+async function saveWatchLink(ctx, chatId, item, url) {
+  const clean = url.replace(/[).,!?»"']+$/, '');
+  if (!/^https?:\/\//i.test(clean)) return say(ctx, chatId, 'Это не похоже на ссылку 🤔');
+  const meta = { ...parseMeta(item.meta), watch_url: trimTo(clean, 500) };
+  const updated = await updateItem(ctx.db, item.id, { meta: JSON.stringify(meta) });
+  return sendCard(ctx, chatId, updated, { header: '📺 Ссылка «где смотреть» сохранена' });
 }
 
 // ---------- карточка ----------
@@ -1207,7 +1264,7 @@ async function editCard(ctx, message, item, mode = 'main', header) {
 function itemIdFromMarkup(markup) {
   for (const row of markup?.inline_keyboard || []) {
     for (const b of row) {
-      const m = String(b.callback_data || '').match(/^(?:st|tm|dl|ty|v|dy|tk|pi|rf|rv):(\d+)/);
+      const m = String(b.callback_data || '').match(/^(?:st|tm|dl|ty|v|dy|tk|pi|rf|rv|wl):(\d+)/);
       if (m) return Number(m[1]);
     }
   }
@@ -1237,6 +1294,10 @@ async function onCallback(cq, ctx) {
     const excludeId = Number(b) || null;
     return sendRandomPick(ctx, message.chat.id, a, { excludeId, replaceMessage: excludeId ? message : null });
   }
+  if (action === 'wq') {
+    await answer(b === 'rm' ? 'Убрал' : undefined);
+    return onWatchChoice(ctx, message, Number(a), b);
+  }
   if (action === 'tq') {
     await answer(b === 'd' ? 'Записываю' : undefined);
     return onTicketChoice(ctx, message, Number(a), b);
@@ -1251,7 +1312,8 @@ async function onCallback(cq, ctx) {
 
   switch (action) {
     case 'st': {
-      if (!STATUSES.includes(b) || item.status === b) return answer();
+      if (!STATUSES.includes(b)) return answer();
+      if (item.status === b) return answer(`Уже «${statusLabel(item.type, b)}»`);
       await answer(statusLabel(item.type, b));
       const updated = await updateItem(ctx.db, id, { status: b });
       await editCard(ctx, message, updated);
@@ -1261,6 +1323,9 @@ async function onCallback(cq, ctx) {
     case 'tk':
       await answer();
       return askTicketDate(ctx, message.chat.id, item);
+    case 'wl':
+      await answer();
+      return askWatchLink(ctx, message.chat.id, item);
     case 'op':
       await answer();
       return sendCard(ctx, message.chat.id, item);

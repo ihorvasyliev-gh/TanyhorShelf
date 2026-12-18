@@ -230,6 +230,15 @@ export async function findTicketQuestion(db, chatId) {
   return row ? { id: row.id, ...JSON.parse(row.payload) } : null;
 }
 
+/** Последний вопрос «пришлите ссылку, где смотреть» в этом чате за 10 минут. */
+export async function findWatchQuestion(db, chatId) {
+  const row = await db.prepare(
+    `SELECT id, payload FROM pending WHERE chat_id = ? AND payload LIKE '{"watchFor":%'
+     AND created_at > strftime('%Y-%m-%dT%H:%M:%SZ','now','-10 minutes') ORDER BY id DESC LIMIT 1`,
+  ).bind(chatId).first();
+  return row ? { id: row.id, ...JSON.parse(row.payload) } : null;
+}
+
 export async function loadPending(db, id) {
   const row = await db.prepare('SELECT payload FROM pending WHERE id = ?').bind(id).first();
   return row ? JSON.parse(row.payload) : null;
@@ -282,8 +291,9 @@ export function watchText(m = {}) {
   return '';
 }
 
-/** Ссылка «где смотреть»: страница TMDB с сервисами или поиск JustWatch по названию. */
+/** Ссылка «где смотреть»: своя ссылка, страница TMDB с сервисами или поиск JustWatch по названию. */
 export function watchUrl(item, m = {}) {
+  if (m.watch_url) return m.watch_url;
   if (m.watch?.link) return m.watch.link;
   const q = item.original_title || item.title;
   return q ? `https://www.justwatch.com/ie/search?q=${encodeURIComponent(q)}` : null;
@@ -357,11 +367,6 @@ export function cardKeyboard(item, mode = 'main', { randomType = null } = {}) {
     rows.push([button('← Назад', `v:${id}`)]);
     return { inline_keyboard: rows };
   }
-  if (mode === 'confirm-delete') {
-    return {
-      inline_keyboard: [[button('🗑 Да, удалить', `dy:${id}`), button('Отмена', `v:${id}`)]],
-    };
-  }
   const statusRow = STATUSES.map((s) => {
     const label = statusLabel(item.type, s);
     return button(item.status === s ? `● ${label}` : label, `st:${id}:${s}`);
@@ -370,11 +375,19 @@ export function cardKeyboard(item, mode = 'main', { randomType = null } = {}) {
   if (canRefresh(item)) tools.push(button('🔄 Обновить', `rf:${id}`));
   tools.push(button('🗑 Удалить', `dl:${id}`));
 
-  const rows = [statusRow, tools];
+  // Подтверждение удаления встаёт на место тех же кнопок, а «Да, удалить» — ровно туда, где была «Удалить»:
+  // быстрый второй тап по тому же месту попадает в подтверждение, а не в соседнюю кнопку.
+  const toolsRow = mode === 'confirm-delete'
+    ? [button('↩️ Отмена', `v:${id}`), button('🗑 Да, удалить', `dy:${id}`)]
+    : tools;
+  const rows = [statusRow, toolsRow];
+  const extraRow = [];
   if (canHaveTickets(item)) {
     const label = item.type === 'event' ? '📅 Дата билетов' : '🎫 Билеты в кино';
-    rows.push([button(label, `tk:${id}`)]);
+    extraRow.push(button(label, `tk:${id}`));
   }
+  if (canWatch(item)) extraRow.push(button('📺 Где смотреть', `wl:${id}`));
+  if (extraRow.length) rows.push(extraRow);
   if (item.type === 'video') rows.push([button('🔍 Распознать, что внутри', `rv:${id}`)]);
   if (!item.poster_url) rows.push([button('🖼 Найти картинку', `pi:${id}`)]);
   if (randomType) rows.push([button('🎲 Другой вариант', `rd:${randomType}:${id}`)]);
