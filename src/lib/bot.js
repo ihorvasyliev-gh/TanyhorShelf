@@ -1,6 +1,7 @@
 // Логика бота: сообщения и нажатия кнопок.
 import { tg, allowedUsers, esc, button, trimTo } from './telegram.js';
-import { searchTmdb, tmdbDetails, searchBooks, bookDetails, itemFromLink } from './sources.js';
+import { searchTmdb, tmdbDetails, searchBooks, bookDetails, itemFromLink, fetchPage } from './sources.js';
+import { recognizeImage, downloadTelegramFile, downloadImage } from './vision.js';
 import {
   TYPES, STATUSES, statusLabel, insertItem, getItem, updateItem, deleteItem, listItems,
   savePending, loadPending, cardText, cardKeyboard, shortLine,
@@ -31,7 +32,8 @@ const HELP = [
   '<b>Как добавить</b>',
   '• Напишите название: <i>Северные воды</i>. Я найду варианты, выберите нужный.',
   '• Можно подсказать тип: <i>книга Мастер и Маргарита</i>, <i>сериал Тьма</i>, <i>игра Hades 2</i>, <i>купить кофемолку</i>.',
-  '• Пришлите ссылку: на товар, IMDb, TMDB или что угодно.',
+  '• Пришлите скриншот (кадр из рилса, постер, обложку, товар): я попробую узнать, что на нём.',
+  '• Пришлите ссылку: на товар, рилс, IMDb, TMDB или что угодно.',
   '',
   '<b>Управление</b>',
   '• Под каждой карточкой кнопки: статус, тип, удаление.',
@@ -96,16 +98,20 @@ async function onMessage(msg, ctx) {
   const repliedId = itemIdFromMarkup(msg.reply_to_message?.reply_markup);
   if (repliedId && text) return onReplyToCard(ctx, chatId, repliedId, text);
 
-  if (msg.photo?.length && !text) {
-    return say(ctx, chatId,
-      'Распознавание скриншотов скоро появится. Пока напишите название или добавьте его подписью к картинке.');
-  }
+  const image = msg.photo?.length
+    ? msg.photo[msg.photo.length - 1].file_id
+    : (msg.document && /^image\//.test(msg.document.mime_type || '') ? msg.document.file_id : null);
+  if (image) return onImage(ctx, chatId, user, image, text);
 
   if (!text) return say(ctx, chatId, 'Пришлите название или ссылку. /help — подсказка.');
   if (text.startsWith('/')) return say(ctx, chatId, 'Не знаю такой команды. /help — подсказка.');
 
   const link = text.match(URL_RE);
-  if (link) return addFromLink(ctx, chatId, user, link[0], text.replace(link[0], '').trim());
+  if (link) {
+    const rest = text.replace(link[0], '').trim();
+    if (CLIP_HOSTS.test(link[0])) return onClipLink(ctx, chatId, user, link[0], rest);
+    return addFromLink(ctx, chatId, user, link[0], rest);
+  }
 
   return searchAndOffer(ctx, chatId, user, text);
 }
@@ -132,7 +138,21 @@ async function searchAndOffer(ctx, chatId, user, rawText) {
   query = trimTo(query, 200);
 
   await tg(ctx.env, 'sendChatAction', { chat_id: chatId, action: 'typing' });
+  const candidates = await findCandidates(ctx, query, forced);
 
+  // Игры, покупки и «другое» без поиска добавляем сразу как есть.
+  if (forced && !candidates.length && ['game', 'purchase', 'other'].includes(forced)) {
+    const pid = await savePending(ctx.db, chatId, { query, forced, candidates: [] });
+    return pick(ctx, { chatId, pid, choice: 'raw', user });
+  }
+
+  const intro = candidates.length
+    ? `Что из этого «${esc(query)}»?`
+    : `Ничего не нашёл по «${esc(query)}». Добавить как есть?`;
+  return offerCandidates(ctx, chatId, { query, forced, candidates, intro });
+}
+
+async function findCandidates(ctx, query, forced) {
   let candidates = [];
   if (forced === 'movie') candidates = await searchTmdb(ctx.env, query, 'movie', 6);
   else if (forced === 'series' || forced === 'anime') candidates = await searchTmdb(ctx.env, query, 'tv', 6);
@@ -145,14 +165,12 @@ async function searchAndOffer(ctx, chatId, user, rawText) {
     candidates = [...media.slice(0, 5), ...books.slice(0, 2)];
   }
   if (forced === 'anime') candidates = candidates.map((c) => ({ ...c, type: 'anime' }));
+  return candidates;
+}
 
-  // Игры, покупки и «другое» без поиска добавляем сразу как есть.
-  if (forced && !candidates.length && ['game', 'purchase', 'other'].includes(forced)) {
-    const pid = await savePending(ctx.db, chatId, { query, forced, candidates: [] });
-    return pick(ctx, { chatId, pid, choice: 'raw', user });
-  }
-
-  const pid = await savePending(ctx.db, chatId, { query, forced, candidates });
+/** Показать варианты кнопками (или обновить сообщение editMessageId). */
+async function offerCandidates(ctx, chatId, { query, forced, candidates, intro, url = null, editMessageId = null }) {
+  const pid = await savePending(ctx.db, chatId, { query, forced, candidates, url });
   const rows = candidates.map((c, i) => {
     const icon = (TYPES[c.type] || TYPES.other).icon;
     const extra = [c.year, c.author].filter(Boolean).join(', ');
@@ -162,10 +180,100 @@ async function searchAndOffer(ctx, chatId, user, rawText) {
   rows.push([button(`✍️ Добавить как есть (${rawType.one.toLowerCase()})`, `pk:${pid}:raw`)]);
   rows.push([button('Отмена', `pk:${pid}:x`)]);
 
+  const markup = { inline_keyboard: rows };
+  if (editMessageId) {
+    const res = await tg(ctx.env, 'editMessageText', {
+      chat_id: chatId, message_id: editMessageId, text: intro, parse_mode: 'HTML',
+      link_preview_options: { is_disabled: true }, reply_markup: markup,
+    });
+    if (res.ok) return res;
+  }
+  return say(ctx, chatId, intro, { reply_markup: markup });
+}
+
+// ---------- картинки и рилсы ----------
+
+const CLIP_HOSTS = /^https?:\/\/(?:[\w-]+\.)*(?:instagram\.com|tiktok\.com|youtube\.com|youtu\.be|vk\.com|vkvideo\.ru|x\.com|twitter\.com|threads\.net|facebook\.com|fb\.watch|pinterest\.[a-z.]+|pin\.it)\//i;
+
+const VISION_TYPE_LABEL = {
+  movie: 'фильм', series: 'сериал', anime: 'аниме', book: 'книга', game: 'игра', purchase: 'покупка',
+};
+
+async function onImage(ctx, chatId, user, fileId, caption) {
+  const status = await say(ctx, chatId, '🔎 Смотрю, что на картинке…');
+  const statusId = status?.result?.message_id || null;
+  const file = await downloadTelegramFile(ctx.env, fileId);
+  if (!file) return finishStatus(ctx, chatId, statusId, 'Не получилось скачать картинку, попробуйте ещё раз.');
+  return recognizeAndOffer(ctx, chatId, user, { file, hint: caption, statusId });
+}
+
+async function onClipLink(ctx, chatId, user, url, note) {
+  const status = await say(ctx, chatId, '🔎 Смотрю, что в этом видео…');
+  const statusId = status?.result?.message_id || null;
+  const page = await fetchPage(url);
+  const hint = [page?.title, page?.description, note].filter(Boolean).join(' — ');
+  const file = page?.image ? await downloadImage(page.image) : null;
+
+  if (!file) {
+    // Превью не досталось: попробуем хотя бы по тексту страницы, иначе сохраним ссылку как есть.
+    if (statusId) await tg(ctx.env, 'deleteMessage', { chat_id: chatId, message_id: statusId });
+    return addFromLink(ctx, chatId, user, url, note);
+  }
+  return recognizeAndOffer(ctx, chatId, user, { file, hint, statusId, url });
+}
+
+async function recognizeAndOffer(ctx, chatId, user, { file, hint, statusId, url = null }) {
+  const seen = await recognizeImage(ctx.env, file.bytes, file.mime, hint || '');
+  if (seen.error === 'no-ai') {
+    return finishStatus(ctx, chatId, statusId, 'Распознавание картинок ещё не подключено. Напишите название текстом.');
+  }
+  if (seen.error || !seen.title) {
+    const fallback = hint ? ` Попробую по подписи: «${esc(trimTo(hint, 80))}».` : '';
+    if (hint && !url) {
+      await finishStatus(ctx, chatId, statusId, `Не узнал, что на картинке.${fallback}`);
+      return searchAndOffer(ctx, chatId, user, hint);
+    }
+    if (url) {
+      if (statusId) await tg(ctx.env, 'deleteMessage', { chat_id: chatId, message_id: statusId });
+      return addFromLink(ctx, chatId, user, url, '');
+    }
+    return finishStatus(ctx, chatId, statusId, 'Не узнал, что на картинке. Напишите название текстом, и я найду.');
+  }
+
+  const forced = seen.type === 'unknown' ? null : seen.type;
+  const queries = [seen.title, ...seen.alt_titles].filter(Boolean);
+  let candidates = [];
+  const keys = new Set();
+  for (const q of queries) {
+    const query = forced === 'book' && seen.author ? `${q} ${seen.author}` : q;
+    for (const c of await findCandidates(ctx, query, forced)) {
+      const key = `${c.kind}:${c.media || ''}:${c.id}`;
+      if (!keys.has(key)) { keys.add(key); candidates.push(c); }
+    }
+    if (candidates.length >= 4) break;
+  }
+  // Если модель угадала год, поднимаем совпадения по году наверх.
+  if (seen.year) candidates.sort((a, b) => Number(b.year === seen.year) - Number(a.year === seen.year));
+  candidates = candidates.slice(0, 6);
+
+  const label = forced ? VISION_TYPE_LABEL[forced] : null;
+  const guess = `<b>${esc(seen.title)}</b>${seen.year ? ` (${seen.year})` : ''}${label ? `, ${label}` : ''}`;
+  const unsure = seen.confidence < 0.5 ? ' Не уверен, проверьте.' : '';
   const intro = candidates.length
-    ? `Что из этого «${esc(query)}»?`
-    : `Ничего не нашёл по «${esc(query)}». Добавить как есть?`;
-  return say(ctx, chatId, intro, { reply_markup: { inline_keyboard: rows } });
+    ? `Похоже, это ${guess}.${unsure} Выберите вариант:`
+    : ['game', 'purchase'].includes(forced)
+      ? `Похоже, это ${guess}.${unsure} Добавить?`
+      : `Похоже, это ${guess}.${unsure} В базах не нашёл, добавить как есть?`;
+  return offerCandidates(ctx, chatId, {
+    query: seen.title, forced: forced || 'other', candidates, intro, url, editMessageId: statusId,
+  });
+}
+
+function finishStatus(ctx, chatId, statusId, html) {
+  if (statusId) {
+    return tg(ctx.env, 'editMessageText', { chat_id: chatId, message_id: statusId, text: html, parse_mode: 'HTML' });
+  }
+  return say(ctx, chatId, html);
 }
 
 async function sendList(ctx, chatId, arg) {
@@ -308,7 +416,7 @@ async function pick(ctx, { chatId, pid, choice, message, user }) {
 
   let data = null;
   if (choice === 'raw') {
-    data = { type: pending.forced || 'other', title: pending.query };
+    data = { type: pending.forced || 'other', title: pending.query, url: pending.url || null };
   } else {
     const c = pending.candidates[Number(choice)];
     if (!c) return null;
