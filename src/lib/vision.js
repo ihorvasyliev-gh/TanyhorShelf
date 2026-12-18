@@ -33,7 +33,7 @@ const SCHEMA = {
           year: { type: 'integer', description: 'Release year, 0 if unknown' },
           author: { type: 'string', description: 'Book author, empty if not a book' },
           price: { type: 'string', description: 'For a product: the price exactly as shown, with currency; else empty' },
-          store: { type: 'string', description: 'For a product: shop domain if recognizable, like amazon.co.uk; else empty' },
+          store: { type: 'string', description: 'For a product: shop domain if recognizable; Amazon is amazon.ie unless another Amazon domain is visible; else empty' },
         },
         required: ['type', 'title', 'original_title', 'year', 'author', 'price', 'store'],
         additionalProperties: false,
@@ -49,7 +49,7 @@ const SCHEMA = {
 const GUESS_FORMAT = `Reply with ONLY a JSON object, no prose:
 {"candidates":[{"type":"movie|series|anime|book|game|purchase|event|place|unknown","title":"exact title",
   "original_title":"original or English title, or empty","year":release year or 0,"author":"book author or empty",
-  "price":"for a product, the price as shown with currency, or empty","store":"for a product, shop domain like amazon.co.uk, or empty"}],
+  "price":"for a product, the price as shown with currency, or empty","store":"for a product, shop domain like amazon.ie (Amazon is amazon.ie unless another Amazon domain is visible), or empty"}],
  "confidence":number from 0 to 1 for the first candidate,
  "visible_text":"short summary of the text visible in the image, or empty"}
 Put the most likely candidate first and add other plausible ones, up to 5 in total.
@@ -111,6 +111,13 @@ export function parseVisionJson(raw) {
   }
 }
 
+/** Amazon по умолчанию ирландский: другой домен оставляем, только если он виден на скрине. */
+function amazonDefault(store, visible) {
+  if (!/^(www\.)?amazon\./.test(store || '')) return store;
+  const domain = store.replace(/^www\./, '');
+  return String(visible || '').toLowerCase().includes(domain) ? domain : 'amazon.ie';
+}
+
 function normalize(result) {
   if (!result) return null;
   const clean = (v) => String(v || '').replace(/\s+/g, ' ').trim().slice(0, 150);
@@ -127,7 +134,7 @@ function normalize(result) {
       year: toYear(c?.year),
       author: clean(c?.author) || null,
       price: clean(c?.price).slice(0, 40) || null,
-      store: clean(c?.store).toLowerCase().replace(/^https?:\/\//, '').replace(/\/.*$/, '').slice(0, 60) || null,
+      store: amazonDefault(clean(c?.store).toLowerCase().replace(/^https?:\/\//, '').replace(/\/.*$/, '').slice(0, 60), result?.visible_text) || null,
     }));
   } else {
     // Старый формат (Workers AI): одно название и альтернативы того же типа.
@@ -260,6 +267,35 @@ ${GUESS_FORMAT}`;
 
 const EVENT_KINDS = new Set(['concert', 'theatre', 'comedy', 'exhibition', 'festival', 'sport', 'other']);
 
+/** Ссылка на картинку из ответа модели: только https, без пробелов. Что это правда картинка, проверяем при скачивании. */
+function imageUrl(v) {
+  const url = String(v || '').trim();
+  return /^https:\/\/[^\s"'<>]+$/i.test(url) && url.length <= 800 ? url : null;
+}
+
+function imagePrompt({ type, title, year, details }) {
+  const what = {
+    event: 'the official poster or a press photo of this show / performer',
+    place: 'a photo of this restaurant or cafe (its food or interior), from its website, Instagram or a review',
+    purchase: 'the main product photo of this exact product (e.g. from amazon.ie or the brand shop)',
+    game: 'the cover art of this video game', book: 'the cover of this book',
+  }[type] || 'a representative picture of it (poster, cover or photo)';
+  return `Two friends keep a shared list with pictures. Find a picture for this entry:
+type: ${type}; title: "${title}"${year ? `; year: ${year}` : ''}${details ? `; details: ${details}` : ''}
+Use web search to find ${what}.
+Reply with ONLY a JSON object, no prose:
+{"images":["direct image URL (.jpg/.png/.webp), best first"]}
+Give at most 3 URLs that you actually saw on the pages. If nothing found, return an empty list.`;
+}
+
+/** Найти картинку для записи через веб-поиск Claude. Возвращает { urls } или { error }. */
+export async function findImageWithClaude(env, entry) {
+  const res = await searchLive(env, imagePrompt(entry), 'image');
+  if (res.error) return res;
+  const urls = (Array.isArray(res.raw?.images) ? res.raw.images : []).map(imageUrl).filter(Boolean).slice(0, 3);
+  return { urls };
+}
+
 function eventsPrompt(query, today) {
   return `Today is ${today}. Two friends keep a shared list of things to do. One of them wrote (often in Russian):
 "${query}"
@@ -270,6 +306,7 @@ Reply with ONLY a JSON object, no prose:
 {"events":[{"title":"performer or show name","kind":"concert|theatre|comedy|exhibition|festival|sport|other",
  "date":"YYYY-MM-DD","end_date":"YYYY-MM-DD or empty","time":"HH:MM or empty","venue":"venue name","city":"city",
  "url":"official ticket or event page URL","price":"price range as written, or empty",
+ "image":"direct URL of an official image (poster, photo) as .jpg/.png/.webp seen on the pages, or empty",
  "description":"one or two sentences in Russian about the event"}]}`;
 }
 
@@ -290,6 +327,7 @@ function normalizeEvents(raw) {
       url: /^https?:\/\//i.test(url) ? url : null,
       price: clean(e.price, 60) || null,
       description: clean(e.description, 600) || null,
+      image: imageUrl(e.image),
     };
   }).filter((e) => e.title).slice(0, 6);
 }
@@ -304,7 +342,8 @@ If a specific place is named, find it. If it is a request like "good ramen in Du
 Use web search. Reply with ONLY a JSON object, no prose:
 {"places":[{"name":"place name","kind":"restaurant|cafe|bar|bakery|other","cuisine":"cuisine or speciality, in Russian",
  "address":"street address","city":"city","price":"price level like €€ or empty","rating":"rating as written, like 4.6 Google, or empty",
- "website":"official website URL or empty","description":"one or two sentences in Russian about why it is good"}]}`;
+ "website":"official website URL or empty","description":"one or two sentences in Russian about why it is good",
+ "image":"direct URL of an official image (poster, photo) as .jpg/.png/.webp seen on the pages, or empty"}]}`;
 }
 
 function normalizePlaces(raw) {
@@ -327,6 +366,7 @@ function normalizePlaces(raw) {
       url: /^https?:\/\//i.test(website) ? website : null,
       maps_url: `https://www.google.com/maps/search/?api=1&query=${encodeURIComponent(where)}`,
       description: clean(p.description, 600) || null,
+      image: imageUrl(p.image),
     };
   }).filter((p) => p.title).slice(0, 5);
 }
@@ -352,9 +392,10 @@ async function searchLive(env, prompt, label) {
 function productsPrompt(query) {
   return `Two friends keep a shared wishlist. They want to buy this product:
 "${query}"
-Use web search to find pages where this exact product can be bought, preferably in Ireland or the EU (Amazon, the brand's own shop, big retailers).
+Use web search to find pages where this exact product can be bought, in Ireland: amazon.ie first, then the brand's own shop and big Irish or EU retailers that deliver to Ireland.
 Reply with ONLY a JSON object, no prose:
-{"products":[{"title":"product name as on the page","store":"shop name","url":"direct product page URL","price":"price with currency as on the page, or empty"}]}
+{"products":[{"title":"product name as on the page","store":"shop name","url":"direct product page URL","price":"price with currency as on the page, or empty",
+  "image":"direct URL of the main product photo as .jpg/.png/.webp seen on the page, or empty"}]}
 At most 5, best match first. Only real product pages, no search result pages.`;
 }
 
@@ -363,7 +404,10 @@ function normalizeProducts(raw) {
   const clean = (v, n = 150) => String(v || '').replace(/\s+/g, ' ').trim().slice(0, n);
   return list.map((p) => {
     const url = clean(p.url, 500);
-    return { title: clean(p.title), store: clean(p.store, 60) || null, url: /^https?:\/\//i.test(url) ? url : null, price: clean(p.price, 40) || null };
+    return {
+      title: clean(p.title), store: clean(p.store, 60) || null, url: /^https?:\/\//i.test(url) ? url : null,
+      price: clean(p.price, 40) || null, image: imageUrl(p.image),
+    };
   }).filter((p) => p.title && p.url).slice(0, 5);
 }
 

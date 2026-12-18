@@ -47,6 +47,7 @@ export async function onRequestGet({ request, env }) {
       { command: 'menu', description: '📋 Полка по категориям' },
       { command: 'tickets', description: '🎫 Наши билеты' },
       { command: 'list', description: 'Последние записи (можно: /list книги)' },
+      { command: 'pictures', description: '🖼 Найти картинки, где их нет' },
       { command: 'help', description: 'Как пользоваться' },
       { command: 'id', description: 'Мой Telegram ID' },
     ],
