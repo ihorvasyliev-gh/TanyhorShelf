@@ -1,0 +1,331 @@
+// Полка: читает /api/items и показывает карточки с фильтрами.
+// Все строки из базы вставляются только через textContent.
+
+const TYPES = {
+  movie:    { label: 'Фильмы',  one: 'Фильм',   icon: '🎬' },
+  series:   { label: 'Сериалы', one: 'Сериал',  icon: '📺' },
+  anime:    { label: 'Аниме',   one: 'Аниме',   icon: '🌸' },
+  book:     { label: 'Книги',   one: 'Книга',   icon: '📚' },
+  game:     { label: 'Игры',    one: 'Игра',    icon: '🎮' },
+  purchase: { label: 'Покупки', one: 'Покупка', icon: '🛍️' },
+  other:    { label: 'Другое',  one: 'Другое',  icon: '✨' },
+};
+
+const STATUSES = {
+  want:        { label: 'Хочу' },
+  in_progress: { label: 'В процессе' },
+  done:        { label: 'Готово' },
+};
+
+// Для разных типов «готово» звучит по-разному.
+const DONE_LABEL = {
+  movie: 'Посмотрено', series: 'Посмотрено', anime: 'Посмотрено',
+  book: 'Прочитано', game: 'Пройдено', purchase: 'Куплено',
+};
+const PROGRESS_LABEL = {
+  movie: 'Смотрим', series: 'Смотрим', anime: 'Смотрим',
+  book: 'Читаю', game: 'Играю', purchase: 'Выбираем',
+};
+
+const state = { items: [], type: 'all', status: 'all', who: 'all', q: '' };
+
+const $ = (sel) => document.querySelector(sel);
+const grid = $('#grid');
+const empty = $('#empty');
+const summary = $('#summary');
+const cardTpl = $('#card-tpl');
+const dialog = $('#details');
+const detailsBody = $('#details-body');
+
+init();
+
+async function init() {
+  readHash();
+  $('#search').value = state.q;
+  $('#search').addEventListener('input', (e) => {
+    state.q = e.target.value.trim();
+    render();
+  });
+  window.addEventListener('hashchange', () => { readHash(); render(); });
+  dialog.addEventListener('click', (e) => { if (e.target === dialog) dialog.close(); });
+
+  try {
+    const res = await fetch('/api/items', { headers: { Accept: 'application/json' } });
+    const data = await res.json().catch(() => ({}));
+    if (!res.ok) throw new Error(data.error || `Ошибка ${res.status}`);
+    state.items = Array.isArray(data.items) ? data.items : [];
+  } catch (err) {
+    showEmpty('Не получилось загрузить полку', err.message);
+    return;
+  }
+  render();
+}
+
+function readHash() {
+  const p = new URLSearchParams(location.hash.slice(1));
+  state.type = p.get('type') || 'all';
+  state.status = p.get('status') || 'all';
+  state.who = p.get('who') || 'all';
+  state.q = p.get('q') || state.q || '';
+}
+
+function writeHash() {
+  const p = new URLSearchParams();
+  if (state.type !== 'all') p.set('type', state.type);
+  if (state.status !== 'all') p.set('status', state.status);
+  if (state.who !== 'all') p.set('who', state.who);
+  const next = p.toString();
+  if (next !== location.hash.slice(1)) history.replaceState(null, '', next ? `#${next}` : location.pathname);
+}
+
+function matches(item, { skip } = {}) {
+  if (skip !== 'type' && state.type !== 'all' && item.type !== state.type) return false;
+  if (skip !== 'status' && state.status !== 'all' && item.status !== state.status) return false;
+  if (skip !== 'who' && state.who !== 'all' && (item.added_by || '') !== state.who) return false;
+  if (state.q) {
+    const hay = `${item.title || ''} ${item.original_title || ''} ${item.meta?.author || ''}`.toLowerCase();
+    if (!hay.includes(state.q.toLowerCase())) return false;
+  }
+  return true;
+}
+
+function render() {
+  writeHash();
+  renderTypeChips();
+  renderSegmented('#status-filter', 'status',
+    [['all', 'Все'], ...Object.entries(STATUSES).map(([k, v]) => [k, v.label])]);
+
+  const people = [...new Set(state.items.map((i) => i.added_by).filter(Boolean))].sort();
+  const whoEl = $('#who-filter');
+  whoEl.hidden = people.length < 2;
+  renderSegmented('#who-filter', 'who', [['all', 'Оба'], ...people.map((p) => [p, p])]);
+
+  const visible = state.items.filter((i) => matches(i));
+  grid.replaceChildren(...visible.map(renderCard));
+
+  if (!state.items.length) {
+    summary.textContent = '';
+    showEmpty('Полка пока пустая', 'Скоро здесь появится всё, что вы отправите боту.');
+  } else if (!visible.length) {
+    summary.textContent = '';
+    showEmpty('Ничего не нашлось', 'Попробуйте другой фильтр или запрос.');
+  } else {
+    empty.hidden = true;
+    summary.textContent = `${visible.length} ${plural(visible.length, ['запись', 'записи', 'записей'])}`;
+  }
+}
+
+function renderTypeChips() {
+  const counts = {};
+  for (const item of state.items) {
+    if (matches(item, { skip: 'type' })) counts[item.type] = (counts[item.type] || 0) + 1;
+  }
+  const total = Object.values(counts).reduce((a, b) => a + b, 0);
+  const entries = [['all', 'Всё', '', total]];
+  for (const [key, t] of Object.entries(TYPES)) {
+    if (counts[key] || state.type === key) entries.push([key, t.label, t.icon, counts[key] || 0]);
+  }
+
+  const el = $('#type-filter');
+  el.replaceChildren(...entries.map(([key, label, icon, count]) => {
+    const b = document.createElement('button');
+    b.type = 'button';
+    b.className = 'chip';
+    b.setAttribute('aria-pressed', String(state.type === key));
+    if (icon) {
+      const i = document.createElement('span');
+      i.className = 'chip__icon';
+      i.textContent = icon;
+      b.append(i);
+    }
+    b.append(label);
+    const c = document.createElement('span');
+    c.className = 'chip__count';
+    c.textContent = count;
+    b.append(c);
+    b.addEventListener('click', () => { state.type = key; render(); });
+    return b;
+  }));
+}
+
+function renderSegmented(selector, key, options) {
+  const el = $(selector);
+  el.replaceChildren(...options.map(([value, label]) => {
+    const b = document.createElement('button');
+    b.type = 'button';
+    b.textContent = label;
+    b.setAttribute('aria-pressed', String(state[key] === value));
+    b.addEventListener('click', () => { state[key] = value; render(); });
+    return b;
+  }));
+}
+
+function statusLabel(item) {
+  if (item.status === 'done') return DONE_LABEL[item.type] || STATUSES.done.label;
+  if (item.status === 'in_progress') return PROGRESS_LABEL[item.type] || STATUSES.in_progress.label;
+  return STATUSES.want.label;
+}
+
+function subtitle(item) {
+  const m = item.meta || {};
+  const parts = [];
+  if (item.year) parts.push(String(item.year));
+  if (m.author) parts.push(m.author);
+  if (m.seasons) parts.push(`${m.seasons} ${plural(m.seasons, ['сезон', 'сезона', 'сезонов'])}`);
+  if (m.episodes) parts.push(`${m.episodes} ${plural(m.episodes, ['серия', 'серии', 'серий'])}`);
+  if (m.runtime) parts.push(formatRuntime(m.runtime));
+  if (item.price) parts.push(item.price);
+  return parts.join(' · ');
+}
+
+function renderCard(item) {
+  const node = cardTpl.content.firstElementChild.cloneNode(true);
+  const type = TYPES[item.type] || TYPES.other;
+  node.dataset.status = item.status;
+
+  fillPoster(node.querySelector('.card__poster'), item, type);
+  node.querySelector('.badge--type').textContent = `${type.icon} ${type.one}`;
+  const st = node.querySelector('.badge--status');
+  st.textContent = statusLabel(item);
+  st.dataset.status = item.status;
+  node.querySelector('.card__title').textContent = item.title;
+  node.querySelector('.card__sub').textContent = subtitle(item);
+
+  const open = () => openDetails(item);
+  node.addEventListener('click', open);
+  node.addEventListener('keydown', (e) => {
+    if (e.key === 'Enter' || e.key === ' ') { e.preventDefault(); open(); }
+  });
+  return node;
+}
+
+function fillPoster(el, item, type) {
+  const url = safeUrl(item.poster_url);
+  if (url) {
+    const img = document.createElement('img');
+    img.src = url;
+    img.alt = '';
+    img.loading = 'lazy';
+    img.decoding = 'async';
+    img.referrerPolicy = 'no-referrer';
+    img.addEventListener('error', () => { img.remove(); placeholder(el, item, type); });
+    el.append(img);
+  } else {
+    placeholder(el, item, type);
+  }
+}
+
+function placeholder(el, item, type) {
+  el.classList.add('card__poster--empty');
+  el.style.setProperty('--hue', String(hashHue(item.title || '')));
+  const icon = document.createElement('span');
+  icon.className = 'poster-icon';
+  icon.textContent = type.icon;
+  el.append(icon);
+}
+
+function openDetails(item) {
+  const type = TYPES[item.type] || TYPES.other;
+  const m = item.meta || {};
+  const frag = document.createDocumentFragment();
+
+  const head = el('div', 'details__head');
+  const poster = el('div', 'details__poster');
+  fillPoster(poster, item, type);
+  head.append(poster);
+
+  const info = el('div', 'details__info');
+  const badges = el('div', 'card__badges');
+  badges.append(el('span', 'badge badge--type', `${type.icon} ${type.one}`));
+  const st = el('span', 'badge badge--status', statusLabel(item));
+  st.dataset.status = item.status;
+  badges.append(st);
+  info.append(badges);
+  info.append(el('h2', 'details__title', item.title));
+  if (item.original_title && item.original_title !== item.title) {
+    info.append(el('p', 'details__orig', item.original_title));
+  }
+  const sub = subtitle(item);
+  if (sub) info.append(el('p', 'details__sub', sub));
+  if (Array.isArray(m.genres) && m.genres.length) info.append(el('p', 'details__genres', m.genres.join(', ')));
+  if (item.rating) info.append(el('p', 'details__rating', `Оценка: ${item.rating}/10`));
+  head.append(info);
+  frag.append(head);
+
+  if (item.description) frag.append(el('p', 'details__desc', item.description));
+  if (item.note) {
+    const note = el('blockquote', 'details__note', item.note);
+    frag.append(note);
+  }
+
+  const foot = el('div', 'details__foot');
+  const who = [item.added_by && `Добавил(а) ${item.added_by}`, formatDate(item.created_at)].filter(Boolean).join(' · ');
+  foot.append(el('span', 'details__meta', who));
+  const link = safeUrl(item.url);
+  if (link) {
+    const a = el('a', 'btn', item.type === 'purchase' ? 'Открыть в магазине' : 'Открыть ссылку');
+    a.href = link;
+    a.target = '_blank';
+    a.rel = 'noopener noreferrer';
+    foot.append(a);
+  }
+  frag.append(foot);
+
+  detailsBody.replaceChildren(frag);
+  dialog.showModal();
+}
+
+// ---------- helpers ----------
+
+function el(tag, className, text) {
+  const n = document.createElement(tag);
+  if (className) n.className = className;
+  if (text != null) n.textContent = text;
+  return n;
+}
+
+function showEmpty(title, text) {
+  grid.replaceChildren();
+  const h = el('p', 'empty__title', title);
+  const p = el('p', 'empty__text', text || '');
+  empty.replaceChildren(h, p);
+  empty.hidden = false;
+}
+
+function safeUrl(value) {
+  if (!value) return null;
+  try {
+    const u = new URL(value, location.origin);
+    return u.protocol === 'https:' || u.protocol === 'http:' ? u.href : null;
+  } catch {
+    return null;
+  }
+}
+
+function plural(n, [one, few, many]) {
+  const a = Math.abs(n) % 100;
+  const b = a % 10;
+  if (a > 10 && a < 20) return many;
+  if (b > 1 && b < 5) return few;
+  if (b === 1) return one;
+  return many;
+}
+
+function formatRuntime(min) {
+  const h = Math.floor(min / 60);
+  const m = min % 60;
+  return h ? `${h} ч ${m ? `${m} мин` : ''}`.trim() : `${m} мин`;
+}
+
+function formatDate(iso) {
+  if (!iso) return '';
+  const d = new Date(iso);
+  if (Number.isNaN(d.getTime())) return '';
+  return d.toLocaleDateString('ru-RU', { day: 'numeric', month: 'long', year: 'numeric' });
+}
+
+function hashHue(s) {
+  let h = 0;
+  for (const ch of s) h = (h * 31 + ch.codePointAt(0)) >>> 0;
+  return h % 360;
+}

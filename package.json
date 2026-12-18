@@ -1,0 +1,12 @@
+{
+  "name": "tanyhorshelf",
+  "private": true,
+  "version": "0.1.0",
+  "description": "Полка фильмов, сериалов, книг и покупок на Cloudflare Pages + D1",
+  "scripts": {
+    "dev": "wrangler pages dev public --d1 DB"
+  },
+  "devDependencies": {
+    "wrangler": "^4.176.0"
+  }
+}

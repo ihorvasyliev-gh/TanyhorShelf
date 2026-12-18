@@ -1,0 +1,60 @@
+<!DOCTYPE html>
+<html lang="ru">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Полка</title>
+  <meta name="description" content="Что посмотреть, почитать и купить">
+  <meta name="theme-color" content="#14131a">
+  <link rel="icon" href="/favicon.svg" type="image/svg+xml">
+  <link rel="stylesheet" href="/style.css">
+</head>
+<body>
+  <header class="top">
+    <div class="top__inner">
+      <h1 class="logo">Полка</h1>
+      <label class="search">
+        <span class="visually-hidden">Поиск</span>
+        <input id="search" type="search" placeholder="Поиск по названию" autocomplete="off">
+      </label>
+    </div>
+  </header>
+
+  <main class="wrap">
+    <nav class="filters" aria-label="Фильтры">
+      <div class="chips" id="type-filter" role="group" aria-label="Тип"></div>
+      <div class="filters__row">
+        <div class="segmented" id="status-filter" role="group" aria-label="Статус"></div>
+        <div class="segmented" id="who-filter" role="group" aria-label="Кто добавил"></div>
+      </div>
+    </nav>
+
+    <p class="summary" id="summary" aria-live="polite"></p>
+    <section class="grid" id="grid" aria-label="Записи"></section>
+    <div class="empty" id="empty" hidden></div>
+  </main>
+
+  <dialog class="details" id="details">
+    <form method="dialog" class="details__close-form">
+      <button class="details__close" aria-label="Закрыть">×</button>
+    </form>
+    <div class="details__body" id="details-body"></div>
+  </dialog>
+
+  <template id="card-tpl">
+    <article class="card" tabindex="0">
+      <div class="card__poster"></div>
+      <div class="card__info">
+        <div class="card__badges">
+          <span class="badge badge--type"></span>
+          <span class="badge badge--status"></span>
+        </div>
+        <h2 class="card__title"></h2>
+        <p class="card__sub"></p>
+      </div>
+    </article>
+  </template>
+
+  <script src="/app.js" type="module"></script>
+</body>
+</html>
