@@ -18,7 +18,7 @@
 
 1. **База.** Панель Cloudflare → *Storage & Databases* → *D1* → *Create database*, имя `shelf`.
    Откройте базу → вкладка *Console*, вставьте содержимое `migrations/0001_init.sql` и нажмите *Execute*.
-2. **Сайт.** *Workers & Pages* → *Create* → вкладка *Pages* → *Connect to Git* → репозиторий `TanyhorShelf`.
+2. **Сайт.** *Workers & Pages* → *Create application* → *Pages* (если по умолчанию открылись Workers, внизу есть ссылка на Pages) → *Connect to Git* → репозиторий `TanyhorShelf`.
    Production branch: `main`. Framework preset: *None*. Build command: пусто. Build output directory: `public`.
 3. **Привязка базы.** В проекте Pages → *Settings* → *Bindings* → *Add* → *D1 database*.
    Variable name: `DB`, база: `shelf`. Сохраните и сделайте *Retry deployment* последнего деплоя.
