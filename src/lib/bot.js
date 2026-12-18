@@ -1,7 +1,7 @@
 // Логика бота: сообщения и нажатия кнопок.
 import { tg, allowedUsers, esc, button, trimTo } from './telegram.js';
 import { searchTmdb, tmdbDetails, searchBooks, bookDetails, itemFromLink, fetchPage } from './sources.js';
-import { recognizeImage, downloadTelegramFile, downloadImage } from './vision.js';
+import { recognizeImage, recognizeText, downloadTelegramFile, downloadImage } from './vision.js';
 import {
   TYPES, STATUSES, statusLabel, insertItem, getItem, updateItem, deleteItem, listItems,
   savePending, loadPending, cardText, cardKeyboard, shortLine,
@@ -19,6 +19,10 @@ const PREFIXES = [
   [/^(купить|покупка|хочу купить|buy)(?=[\s:—-]|$)[\s:—-]*/i, 'purchase'],
   [/^(другое|other)(?=[\s:—-]|$)[\s:—-]*/i, 'other'],
 ];
+
+// «фильм, в котором подменили маму» — это описание, а не название.
+const DESCRIPTION_RE = /(^|[\s,])(где|когда|в котором|в которой|в которых|про то|о том|который|которая|которое|которые|where|about a)(?=[\s,]|$)/i;
+const looksLikeDescription = (text) => DESCRIPTION_RE.test(text) || text.split(/\s+/).filter(Boolean).length >= 7;
 
 const LIST_TYPES = {
   фильмы: 'movie', фильм: 'movie', сериалы: 'series', сериал: 'series', аниме: 'anime',
@@ -137,8 +141,19 @@ async function searchAndOffer(ctx, chatId, user, rawText) {
   if (!query) return say(ctx, chatId, 'А название?');
   query = trimTo(query, 200);
 
+  // Описание словами: просим Claude понять, о чём речь (если он подключён).
+  const canGuess = ctx.env.ANTHROPIC_API_KEY && !['game', 'purchase', 'other'].includes(forced);
+  if (canGuess && looksLikeDescription(query)) {
+    const done = await guessFromText(ctx, chatId, rawText, forced);
+    if (done) return done;
+  }
+
   await tg(ctx.env, 'sendChatAction', { chat_id: chatId, action: 'typing' });
   const candidates = await findCandidates(ctx, query, forced);
+  if (!candidates.length && canGuess && !looksLikeDescription(query)) {
+    const done = await guessFromText(ctx, chatId, rawText, forced);
+    if (done) return done;
+  }
 
   // Игры, покупки и «другое» без поиска добавляем сразу как есть.
   if (forced && !candidates.length && ['game', 'purchase', 'other'].includes(forced)) {
@@ -150,6 +165,19 @@ async function searchAndOffer(ctx, chatId, user, rawText) {
     ? `Что из этого «${esc(query)}»?`
     : `Ничего не нашёл по «${esc(query)}». Добавить как есть?`;
   return offerCandidates(ctx, chatId, { query, forced, candidates, intro });
+}
+
+/** Угадать название по описанию. Возвращает null, если не вышло (тогда ищем как обычно). */
+async function guessFromText(ctx, chatId, rawText, forced) {
+  const status = await say(ctx, chatId, '🤔 Вспоминаю, что это может быть…');
+  const statusId = status?.result?.message_id || null;
+  const seen = await recognizeText(ctx.env, rawText);
+  if (seen.error || !seen.title) {
+    if (statusId) await tg(ctx.env, 'deleteMessage', { chat_id: chatId, message_id: statusId });
+    return null;
+  }
+  if (seen.type === 'unknown' && forced) seen.type = forced;
+  return offerGuess(ctx, chatId, seen, { statusId });
 }
 
 async function findCandidates(ctx, query, forced) {
@@ -239,7 +267,11 @@ async function recognizeAndOffer(ctx, chatId, user, { file, hint, statusId, url 
     }
     return finishStatus(ctx, chatId, statusId, 'Не узнал, что на картинке. Напишите название текстом, и я найду.');
   }
+  return offerGuess(ctx, chatId, seen, { statusId, url });
+}
 
+/** Догадка модели → поиск в TMDB/Google Books → кнопки с вариантами. */
+async function offerGuess(ctx, chatId, seen, { statusId = null, url = null }) {
   const forced = seen.type === 'unknown' ? null : seen.type;
   const queries = [seen.title, ...seen.alt_titles].filter(Boolean);
   let candidates = [];

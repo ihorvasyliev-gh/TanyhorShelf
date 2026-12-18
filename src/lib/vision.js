@@ -1,5 +1,25 @@
-// Распознавание картинок бесплатной моделью Cloudflare Workers AI.
+// Распознавание картинок: Claude (если задан ANTHROPIC_API_KEY),
+// а запасной вариант — бесплатная модель Cloudflare Workers AI.
+import Anthropic from '@anthropic-ai/sdk';
 import { tgApiBase } from './telegram.js';
+
+const DEFAULT_CLAUDE_MODEL = 'claude-opus-5-5';
+const CLAUDE_MEDIA = new Set(['image/jpeg', 'image/png', 'image/gif', 'image/webp']);
+// Схема ответа: модель обязана вернуть ровно такой JSON.
+const SCHEMA = {
+  type: 'object',
+  properties: {
+    type: { type: 'string', enum: ['movie', 'series', 'anime', 'book', 'game', 'purchase', 'unknown'] },
+    title: { type: 'string' },
+    alt_titles: { type: 'array', items: { type: 'string' } },
+    year: { type: 'integer', description: 'Release year, 0 if unknown' },
+    author: { type: 'string', description: 'Book author, empty if not a book' },
+    confidence: { type: 'number', description: 'From 0 to 1' },
+    visible_text: { type: 'string' },
+  },
+  required: ['type', 'title', 'alt_titles', 'year', 'author', 'confidence', 'visible_text'],
+  additionalProperties: false,
+};
 
 const DEFAULT_MODELS = [
   '@cf/meta/llama-4-scout-17b-16e-instruct',
@@ -8,10 +28,7 @@ const DEFAULT_MODELS = [
 
 const TYPES = new Set(['movie', 'series', 'anime', 'book', 'game', 'purchase', 'unknown']);
 
-const PROMPT = `You help two people keep a shared list of things to watch, read, play or buy.
-Look at this screenshot (it may be a frame from a TikTok/Instagram reel, a poster, a book cover, a game, or a product photo) and identify the specific title it shows.
-Use every clue: on-screen text, subtitles, captions, logos, watermarks, channel names, recognizable actors, characters or scenes.
-Reply with ONLY a JSON object, no prose:
+const FORMAT = `Reply with ONLY a JSON object, no prose:
 {"type":"movie|series|anime|book|game|purchase|unknown",
  "title":"most likely exact title (original or English)",
  "alt_titles":["other likely titles or translations, up to 3"],
@@ -20,6 +37,18 @@ Reply with ONLY a JSON object, no prose:
  "confidence":number from 0 to 1,
  "visible_text":"short summary of the text visible in the image"}
 If you can't identify a specific title, use type "unknown" and put your best guess (or "") in title.`;
+
+const PROMPT = `You help two people keep a shared list of things to watch, read, play or buy.
+Look at this screenshot (it may be a frame from a TikTok/Instagram reel, a poster, a book cover, a game, or a product photo) and identify the specific title it shows.
+Use every clue: on-screen text, subtitles, captions, logos, watermarks, channel names, recognizable actors, characters or scenes.
+Be precise about which entry of a franchise it is: tell sequels, prequels, remakes and reboots apart by the actors and their age, costumes, film grain and the era of the visual effects.
+${FORMAT}`;
+
+const TEXT_PROMPT = `You help two people keep a shared list of things to watch, read, play or buy.
+The user wrote a message (often in Russian) describing something, maybe vaguely: a plot, a scene, an actor, a quote, or a half-remembered title.
+Identify the specific movie, series, anime, book, game or product they mean.
+Put the best match in "title" and other titles that also fit the description in "alt_titles". Leave "visible_text" empty.
+${FORMAT}`;
 
 function toBase64(bytes) {
   let binary = '';
@@ -62,11 +91,112 @@ function normalize(result) {
   };
 }
 
+const WEB_SEARCH_BELOW = 0.75; // ниже этой уверенности Claude перепроверяет ответ в интернете
+
+function claudeClient(env) {
+  return new Anthropic({
+    apiKey: env.ANTHROPIC_API_KEY,
+    baseURL: env.ANTHROPIC_API || undefined,
+    maxRetries: 1,
+    timeout: 50_000,
+  });
+}
+
+function claudeParams(env, model, content, extra) {
+  const params = {
+    model,
+    max_tokens: 8000,
+    messages: [{ role: 'user', content }],
+    ...extra,
+  };
+  params.output_config = { effort: env.CLAUDE_EFFORT || 'medium', ...(extra.output_config || {}) };
+  // Если основная модель откажется отвечать, API сам повторит запрос на запасной.
+  // У Haiku такой возможности нет.
+  if (!/haiku/i.test(model)) {
+    params.betas = ['server-side-fallback-2026-07-01'];
+    params.fallbacks = 'default';
+  }
+  return params;
+}
+
+function claudeText(msg) {
+  return msg.content.filter((b) => b.type === 'text').map((b) => b.text).join('');
+}
+
+/** parts — картинка (или ничего) перед текстом задания. */
+async function recognizeWithClaude(env, parts, prompt) {
+  const model = env.CLAUDE_MODEL || DEFAULT_CLAUDE_MODEL;
+  const client = claudeClient(env);
+
+  // 1) Обычный ответ строго по схеме.
+  const msg = await client.beta.messages.create(claudeParams(env, model, [...parts, { type: 'text', text: prompt }], {
+    output_config: { format: { type: 'json_schema', schema: SCHEMA } },
+  }));
+  if (msg.stop_reason === 'refusal') {
+    console.log(`vision ${model}: refusal ${msg.stop_details?.category || ''}`);
+    return null;
+  }
+  const first = normalize(parseVisionJson(claudeText(msg)));
+  if (!first) {
+    console.log(`vision ${model}: unparsable response ${claudeText(msg).slice(0, 300)}`);
+    return null;
+  }
+  const result = { ...first, model: msg.model || model };
+  if (env.CLAUDE_WEB_SEARCH === '0' || first.confidence >= WEB_SEARCH_BELOW) return result;
+
+  // 2) Не уверен — перепроверяем с веб-поиском. Ошибка здесь не страшна: остаётся ответ из шага 1.
+  try {
+    const checked = await verifyWithWebSearch(env, client, model, parts, prompt, first);
+    if (checked) return { ...checked, model: `${msg.model || model}+web` };
+  } catch (err) {
+    console.log(`vision web search failed: ${err && err.status || ''} ${err && err.message || err}`);
+  }
+  return result;
+}
+
+async function verifyWithWebSearch(env, client, model, parts, prompt, first) {
+  const text = `${prompt}
+
+A first guess was: ${JSON.stringify(first)}
+You are not sure yet. Use web search to verify or correct it: search for the visible text, quotes, subtitles, actor or character names, or a short description of the plot or scene.
+After searching, reply with ONLY the JSON object in the format above, nothing else.`;
+  const messages = [{ role: 'user', content: [...parts, { type: 'text', text }] }];
+  let container;
+  let msg;
+  // Поиск идёт на стороне API; если он не уложился в один ответ (pause_turn), продолжаем.
+  for (let i = 0; i < 3; i++) {
+    const params = claudeParams(env, model, [], {
+      tools: [{ type: 'web_search_20260318', name: 'web_search', max_uses: 3 }],
+    });
+    params.messages = messages;
+    if (container) params.container = container;
+    msg = await client.beta.messages.create(params);
+    if (msg.container?.id) container = msg.container.id;
+    if (msg.stop_reason !== 'pause_turn') break;
+    messages.push({ role: 'assistant', content: msg.content });
+  }
+  if (msg.stop_reason === 'refusal' || msg.stop_reason === 'pause_turn') return null;
+  return normalize(parseVisionJson(claudeText(msg)));
+}
+
 /** Картинка (байты) → что на ней. hint — подпись или текст страницы, если есть. */
 export async function recognizeImage(env, bytes, mime = 'image/jpeg', hint = '') {
-  if (!env.AI) return { error: 'no-ai' };
-  const dataUrl = `data:${mime};base64,${toBase64(bytes)}`;
+  if (!env.ANTHROPIC_API_KEY && !env.AI) return { error: 'no-ai' };
+  const base64 = toBase64(bytes);
   const prompt = hint ? `${PROMPT}\n\nExtra context from the user or the page: ${hint.slice(0, 500)}` : PROMPT;
+
+  if (env.ANTHROPIC_API_KEY && CLAUDE_MEDIA.has(mime) && base64.length < 5_000_000) {
+    try {
+      const image = { type: 'image', source: { type: 'base64', media_type: mime, data: base64 } };
+      const result = await recognizeWithClaude(env, [image], prompt);
+      if (result) return result;
+    } catch (err) {
+      console.log(`vision claude failed: ${err && err.status || ''} ${err && err.message || err}`);
+    }
+  }
+  if (!env.AI) return { error: 'failed' };
+
+  const dataUrl = `data:${mime};base64,${base64}`;
   const models = env.VISION_MODEL ? [env.VISION_MODEL] : DEFAULT_MODELS;
 
   for (const model of models) {
@@ -90,6 +220,18 @@ export async function recognizeImage(env, bytes, mime = 'image/jpeg', hint = '')
     }
   }
   return { error: 'failed' };
+}
+
+/** Описание словами («фильм, где подменили маму») → название. Только через Claude. */
+export async function recognizeText(env, text) {
+  if (!env.ANTHROPIC_API_KEY) return { error: 'no-ai' };
+  const prompt = `${TEXT_PROMPT}\n\nThe user's message:\n${String(text).slice(0, 1000)}`;
+  try {
+    return (await recognizeWithClaude(env, [], prompt)) || { error: 'failed' };
+  } catch (err) {
+    console.log(`text recognition failed: ${err && err.status || ''} ${err && err.message || err}`);
+    return { error: 'failed' };
+  }
 }
 
 /** Скачать фото из Telegram по file_id. */
