@@ -77,3 +77,22 @@ test('movies get a «Где смотреть» button; own link via button or re
   assert.equal(parseMeta(saved.meta).watch_url, 'https://example.org/other');
   assert.equal(saved.note, null, 'link reply is not stored as a note');
 });
+
+test('a link hidden under text (text_link) is accepted as «где смотреть»', async () => {
+  const db = createTestDb();
+  const { item } = await insertItem(db, { type: 'movie', title: 'Ведьмин лес' }, user);
+  const label = 'Смотреть мультфильм Ведьмин лес онлайн';
+  const entities = [{ type: 'text_link', offset: 0, length: label.length, url: 'https://example.net/films/123-wild-wood.html' }];
+
+  await run(db, [cb(`wl:${item.id}`), msg(label, { entities })]);
+  let saved = await getItem(db, item.id);
+  assert.equal(parseMeta(saved.meta).watch_url, 'https://example.net/films/123-wild-wood.html');
+  assert.equal(await getItem(db, 2), null, 'nothing new was added');
+
+  const card = { message_id: 61, chat: { id: 101 }, reply_markup: cardKeyboard(saved) };
+  const other = [{ ...entities[0], url: 'https://example.net/films/other.html' }];
+  await run(db, [msg(label, { entities: other, reply_to_message: card })]);
+  saved = await getItem(db, item.id);
+  assert.equal(parseMeta(saved.meta).watch_url, 'https://example.net/films/other.html');
+  assert.equal(saved.note, null);
+});
