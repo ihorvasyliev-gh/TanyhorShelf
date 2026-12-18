@@ -223,6 +223,9 @@ function subtitle(item) {
     if (item.price) parts.push(item.price);
     return parts.join(' · ');
   }
+  if (m.ticket_date) {
+    parts.push(`🍿 ${shortDate(m.ticket_date)}${m.ticket_time ? `, ${m.ticket_time}` : ''}${m.venue ? ` · ${m.venue}` : ''}`);
+  }
   if (item.year) parts.push(String(item.year));
   if (m.author) parts.push(m.author);
   if (m.seasons) parts.push(`${m.seasons} ${plural(m.seasons, ['сезон', 'сезона', 'сезонов'])}`);
@@ -314,7 +317,7 @@ function openDetails(item) {
   head.append(info);
   frag.append(head);
 
-  if (item.type === 'event' && m.ticket_date) frag.append(ticketBox(item, m));
+  if (m.ticket_date) frag.append(ticketBox(item, m));
   if (item.description) frag.append(el('p', 'details__desc', item.description));
   if (item.note) {
     const note = el('blockquote', 'details__note', item.note);
@@ -358,17 +361,20 @@ function ticketSpan(m) {
     return { allDay: true, start: m.ticket_date.replace(/-/g, ''), end: next.toISOString().slice(0, 10).replace(/-/g, '') };
   }
   const [h, mi] = m.ticket_time.split(':').map(Number);
-  const end = new Date(Date.UTC(y, mo - 1, d, h + 2, mi));
+  const minutes = m.runtime ? Number(m.runtime) + 20 : 120; // в кино ещё реклама
+  const end = new Date(Date.UTC(y, mo - 1, d, h, mi + minutes));
   const stamp = (t) => `${t.getUTCFullYear()}${pad2(t.getUTCMonth() + 1)}${pad2(t.getUTCDate())}T${pad2(t.getUTCHours())}${pad2(t.getUTCMinutes())}00`;
   return { allDay: false, start: stamp(new Date(Date.UTC(y, mo - 1, d, h, mi))), end: stamp(end) };
 }
 
+const calendarTitle = (item) => (['movie', 'anime'].includes(item.type) ? `Кино: ${item.title}` : item.title);
+
 function googleCalendarUrl(item, m) {
   const span = ticketSpan(m);
   const q = new URLSearchParams({
-    action: 'TEMPLATE', text: item.title, dates: `${span.start}/${span.end}`, ctz: 'Europe/Dublin',
+    action: 'TEMPLATE', text: calendarTitle(item), dates: `${span.start}/${span.end}`, ctz: 'Europe/Dublin',
     location: [m.venue, m.city].filter(Boolean).join(', '),
-    details: [item.url ? `Билеты: ${item.url}` : '', item.description || ''].filter(Boolean).join('\n\n').slice(0, 900),
+    details: [item.url ? `${item.type === 'event' ? 'Билеты' : 'Ссылка'}: ${item.url}` : '', item.description || ''].filter(Boolean).join('\n\n').slice(0, 900),
   });
   return `https://calendar.google.com/calendar/render?${q}`;
 }
@@ -389,9 +395,9 @@ function downloadIcs(item, m) {
     'BEGIN:DAYLIGHT', 'DTSTART:19700329T010000', 'RRULE:FREQ=YEARLY;BYMONTH=3;BYDAY=-1SU', 'TZOFFSETFROM:+0000', 'TZOFFSETTO:+0100', 'TZNAME:IST', 'END:DAYLIGHT',
     'END:VTIMEZONE',
     'BEGIN:VEVENT', `UID:shelf-${item.id}-${span.start}@shelf`, `DTSTAMP:${now}`, ...when,
-    `SUMMARY:${icsText(item.title)}`,
+    `SUMMARY:${icsText(calendarTitle(item))}`,
     `LOCATION:${icsText([m.venue, m.city].filter(Boolean).join(', '))}`,
-    `DESCRIPTION:${icsText([item.url ? `Билеты: ${item.url}` : '', item.description || ''].filter(Boolean).join('\n\n'))}`,
+    `DESCRIPTION:${icsText([item.url ? `${item.type === 'event' ? 'Билеты' : 'Ссылка'}: ${item.url}` : '', item.description || ''].filter(Boolean).join('\n\n'))}`,
     ...(safeUrl(item.url) ? [`URL:${safeUrl(item.url)}`] : []),
     'BEGIN:VALARM', 'TRIGGER:-PT3H', 'ACTION:DISPLAY', `DESCRIPTION:${icsText(item.title)}`, 'END:VALARM',
     'END:VEVENT', 'END:VCALENDAR',
@@ -399,7 +405,9 @@ function downloadIcs(item, m) {
   const blob = new Blob([lines.join('\r\n') + '\r\n'], { type: 'text/calendar;charset=utf-8' });
   const a = document.createElement('a');
   a.href = URL.createObjectURL(blob);
-  a.download = `${item.title.replace(/[^\p{L}\p{N}]+/gu, '-').replace(/^-|-$/g, '').slice(0, 60) || 'event'}.ics`;
+  // Только латиница в имени файла: браузеры иногда отбрасывают кириллические имена.
+  const slug = item.title.replace(/[^A-Za-z0-9]+/g, '-').replace(/^-|-$/g, '').slice(0, 50);
+  a.download = `${slug || (item.type === 'event' ? 'event' : 'kino')}-${m.ticket_date}.ics`;
   document.body.append(a);
   a.click();
   a.remove();
@@ -411,7 +419,7 @@ function ticketBox(item, m) {
   const [y, mo, d] = m.ticket_date.split('-').map(Number);
   const when = `${d} ${MONTHS[mo - 1]} ${y}${m.ticket_time ? `, ${m.ticket_time}` : ''}`;
   const info = el('div', 'ticket__info');
-  info.append(el('span', 'ticket__label', '🎫 Наши билеты'));
+  info.append(el('span', 'ticket__label', item.type === 'event' ? '🎫 Наши билеты' : `🍿 Идём в кино${m.venue ? ` · ${m.venue}` : ''}`));
   info.append(el('strong', 'ticket__when', when));
   box.append(info);
   const actions = el('div', 'ticket__actions');

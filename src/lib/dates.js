@@ -66,6 +66,16 @@ export function parseTicketDate(text, event = {}, today = new Date().toISOString
   if (!date) {
     const base = new Date(`${today}T00:00:00Z`);
     const shift = /послезавтра/.test(s) ? 2 : /завтра/.test(s) ? 1 : /сегодня/.test(s) ? 0 : null;
+    const wd = s.match(/(понедельник|вторник|сред[уа]|четверг|пятниц[уа]|суббот[уа]|воскресень[ея]|mon|tue|wed|thu|fri|sat|sun)/);
+    if (shift === null && wd) {
+      const days = ['воскрес', 'понедел', 'вторн', 'сред', 'четв', 'пятн', 'суббот'];
+      const en = ['sun', 'mon', 'tue', 'wed', 'thu', 'fri', 'sat'];
+      let want = days.findIndex((d) => wd[1].startsWith(d));
+      if (want < 0) want = en.indexOf(wd[1]);
+      base.setUTCDate(base.getUTCDate() + ((want - base.getUTCDay() + 7) % 7));
+      date = base.toISOString().slice(0, 10);
+      s = s.replace(wd[0], ' ');
+    }
     if (shift !== null) {
       base.setUTCDate(base.getUTCDate() + shift);
       date = base.toISOString().slice(0, 10);
@@ -82,7 +92,12 @@ export function parseTicketDate(text, event = {}, today = new Date().toISOString
     if ((suffix === 'pm' || suffix === 'вечера' || suffix === 'дня') && h < 12) h += 12;
     if (suffix === 'am' && h === 12) h = 0;
     if (h <= 23 && min <= 59) time = `${pad(h)}:${pad(min)}`;
+    s = s.replace(t[0], ' ');
   }
+  // Что осталось после даты и времени: например, кинотеатр «Arc Cinema».
+  const rest = String(text || '').trim() && s
+    .replace(/(^|\s)(в|во|at|on|на|сеанс|сегодня|завтра|послезавтра)(?=\s|$)/g, ' ')
+    .replace(/[\s,.;:–—-]+/g, ' ').trim();
 
   // Только время, а событие в один день: берём дату события.
   if (!date && time && event.date && (!event.end_date || event.end_date === event.date)) date = event.date;
@@ -90,7 +105,7 @@ export function parseTicketDate(text, event = {}, today = new Date().toISOString
   if (!time && event.time && /^\d{1,2}:\d{2}$/.test(event.time) && (!event.end_date || event.end_date === event.date)) {
     time = event.time.padStart(5, '0');
   }
-  return { date, time };
+  return { date, time, rest: /\p{L}{2,}/u.test(rest || '') ? rest : '' };
 }
 
 /** Похоже ли сообщение на попытку написать дату (а не на новое название вроде «Терминатор 2»). */
@@ -98,6 +113,6 @@ export function looksLikeDate(text) {
   const s = String(text || '').toLowerCase();
   if (!/\d/.test(s)) return false;
   const words = s.replace(/[\d.,:/\-]+/g, ' ').split(/\s+/).filter(Boolean);
-  const ok = /^(в|во|at|am|pm|утра|вечера|дня|ночи|ч|час|часов|года?|г|сегодня|завтра|послезавтра)$/;
+  const ok = /^(в|во|at|am|pm|утра|вечера|дня|ночи|ч|час|часов|года?|г|сегодня|завтра|послезавтра|понедельник|вторник|среду|четверг|пятницу|субботу|воскресенье)$/;
   return words.every((w) => ok.test(w) || MONTH_STEMS.some((stems) => stems.some((st) => w.startsWith(st))));
 }

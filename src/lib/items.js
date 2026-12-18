@@ -45,7 +45,8 @@ export function calendarUrl(item, m) {
   let dates;
   if (m.ticket_time) {
     const [h, min] = m.ticket_time.split(':').map(Number);
-    const end = new Date(Date.UTC(+d.slice(0, 4), +d.slice(4, 6) - 1, +d.slice(6, 8), h + 2, min));
+    const minutes = m.runtime ? Number(m.runtime) + 20 : 120; // в кино ещё реклама перед фильмом
+    const end = new Date(Date.UTC(+d.slice(0, 4), +d.slice(4, 6) - 1, +d.slice(6, 8), h, min + minutes));
     const pad = (n) => String(n).padStart(2, '0');
     const endStr = `${end.getUTCFullYear()}${pad(end.getUTCMonth() + 1)}${pad(end.getUTCDate())}T${pad(end.getUTCHours())}${pad(end.getUTCMinutes())}00`;
     dates = `${d}T${pad(h)}${pad(min)}00/${endStr}`;
@@ -54,11 +55,23 @@ export function calendarUrl(item, m) {
     dates = `${d}/${next.toISOString().slice(0, 10).replace(/-/g, '')}`;
   }
   const q = new URLSearchParams({
-    action: 'TEMPLATE', text: item.title, dates, ctz: 'Europe/Dublin',
+    action: 'TEMPLATE', text: calendarTitle(item), dates, ctz: 'Europe/Dublin',
     location: [m.venue, m.city].filter(Boolean).join(', '),
-    details: [item.url ? `Билеты: ${item.url}` : '', item.description || ''].filter(Boolean).join('\n\n').slice(0, 900),
+    details: [item.url ? `${item.type === 'event' ? 'Билеты' : 'Ссылка'}: ${item.url}` : '', item.description || ''].filter(Boolean).join('\n\n').slice(0, 900),
   });
   return `https://calendar.google.com/calendar/render?${q}`;
+}
+
+export function calendarTitle(item) {
+  return ['movie', 'anime'].includes(item.type) ? `Кино: ${item.title}` : item.title;
+}
+
+/** Можно ли отметить билеты: события и новые фильмы в прокате. */
+export function canHaveTickets(item, m = parseMeta(item.meta)) {
+  if (item.type === 'event') return item.status !== 'want' || Boolean(m.ticket_date);
+  if (item.type !== 'movie' && item.type !== 'anime') return false;
+  if (m.ticket_date) return true;
+  return item.status !== 'done' && Number(item.year) >= new Date().getUTCFullYear() - 1;
 }
 
 /** «25 июля 2027, 19:30» для билетов. */
@@ -130,11 +143,11 @@ export async function listItems(db, { type = null, status = null, limit = 15, of
   return results;
 }
 
-/** События с купленными билетами, ближайшие сверху (прошедшие не показываем). */
+/** Билеты (события и кино), ближайшие сверху; прошедшие не показываем. */
 export async function upcomingTickets(db, today = new Date().toISOString().slice(0, 10)) {
   const { results } = await db.prepare(
     `SELECT id, type, title, year, status, meta FROM items
-     WHERE type = 'event' AND json_extract(meta, '$.ticket_date') >= ?
+     WHERE json_extract(meta, '$.ticket_date') >= ?
      ORDER BY json_extract(meta, '$.ticket_date'), json_extract(meta, '$.ticket_time') LIMIT 30`,
   ).bind(today).all();
   return results;
@@ -212,6 +225,7 @@ export function cardText(item, siteUrl, { header } = {}) {
   lines.push(`${t.icon} ${t.one} · ${statusLabel(item.type, item.status)}`);
   if (isEvent && eventLine(m)) lines.push(`📅 ${esc(eventLine(m))}`);
   if (isEvent && m.ticket_date) lines.push(`🎫 Билеты на ${esc(ticketLine(m))}`);
+  if (!isEvent && m.ticket_date) lines.push(`🎫 Сеанс: ${esc([ticketLine(m), m.venue].filter(Boolean).join(' · '))}`);
   if (item.type === 'place') {
     const where = [m.address, m.city].filter(Boolean).join(', ');
     if (where) lines.push(`📍 ${esc(where)}`);
@@ -237,7 +251,7 @@ export function cardText(item, siteUrl, { header } = {}) {
   const linkName = { purchase: 'магазин', event: 'билеты', place: 'сайт' }[item.type] || 'источник';
   if (item.url) links.push(`<a href="${esc(item.url)}">${linkName}</a>`);
   if (m.maps_url) links.push(`<a href="${esc(m.maps_url)}">карта</a>`);
-  const cal = isEvent ? calendarUrl(item, m) : null;
+  const cal = calendarUrl(item, m);
   if (cal) links.push(`<a href="${esc(cal)}">в календарь</a>`);
   if (siteUrl) links.push(`<a href="${esc(siteUrl)}">полка</a>`);
   const by = item.added_by ? `добавил(а) ${esc(item.added_by)}` : '';
@@ -267,6 +281,9 @@ export function cardKeyboard(item, mode = 'main') {
     return button(item.status === s ? `● ${label}` : label, `st:${id}:${s}`);
   });
   const tools = [button('🏷 Тип', `tm:${id}`), button('🗑 Удалить', `dl:${id}`)];
-  if (item.type === 'event' && item.status !== 'want') tools.splice(1, 0, button('📅 Дата билетов', `tk:${id}`));
+  if (canHaveTickets(item)) {
+    const label = item.type === 'event' ? '📅 Дата билетов' : '🎫 Билеты в кино';
+    tools.splice(1, 0, button(label, `tk:${id}`));
+  }
   return { inline_keyboard: [statusRow, tools] };
 }
