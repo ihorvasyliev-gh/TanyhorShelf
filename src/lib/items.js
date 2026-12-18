@@ -248,7 +248,7 @@ export function cardText(item, siteUrl, { header } = {}) {
   if (item.note) lines.push('', `📝 ${esc(item.note)}`);
 
   const links = [];
-  const linkName = { purchase: 'магазин', event: 'билеты', place: 'сайт' }[item.type] || 'источник';
+  const linkName = item.type === 'game' && m.site ? m.site : { purchase: 'магазин', event: 'билеты', place: 'сайт', game: 'магазин' }[item.type] || 'источник';
   if (item.url) links.push(`<a href="${esc(item.url)}">${linkName}</a>`);
   if (m.maps_url) links.push(`<a href="${esc(m.maps_url)}">карта</a>`);
   const cal = calendarUrl(item, m);

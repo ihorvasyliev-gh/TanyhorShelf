@@ -165,6 +165,76 @@ export async function bookDetails(env, id) {
   };
 }
 
+// ---------- игры: Steam (бесплатно, без ключа) ----------
+
+function steamBase(env) {
+  return (env.STEAM_API || 'https://store.steampowered.com').replace(/\/$/, '');
+}
+
+const STEAM_CDN = 'https://shared.akamai.steamstatic.com/store_item_assets/steam/apps';
+
+export async function searchSteam(env, query, limit = 5) {
+  // Русские названия Steam ищет только с языком russian.
+  const items = await steamSearch(env, query, 'english');
+  const list = items.length || !/[а-яё]/i.test(query) ? items : await steamSearch(env, query, 'russian');
+  // Саундтреки, артбуки и DLC Steam тоже отдаёт как app.
+  const extra = /\b(soundtrack|ost|artbook|art book|dlc|season pass|expansion pack)\b/i;
+  return list.filter((i) => i.type === 'app' && i.id && !extra.test(i.name)).slice(0, limit).map((i) => ({
+    kind: 'steam', id: i.id, type: 'game', title: i.name, year: null,
+  }));
+}
+
+async function steamSearch(env, query, lang) {
+  const url = new URL(`${steamBase(env)}/api/storesearch/`);
+  url.searchParams.set('term', query);
+  url.searchParams.set('l', lang);
+  url.searchParams.set('cc', 'IE');
+  const res = await fetch(url).catch(() => null);
+  if (!res || !res.ok) return [];
+  const data = await res.json().catch(() => null);
+  return data?.items || [];
+}
+
+/** Вертикальная обложка из библиотеки Steam (2:3, как постеры), если она есть; иначе обычная шапка. */
+async function steamCover(id, header) {
+  const tall = `${STEAM_CDN}/${id}/library_600x900.jpg`;
+  const res = await fetch(tall, { method: 'HEAD' }).catch(() => null);
+  return res && res.ok && /^image\//.test(res.headers.get('content-type') || '') ? tall : (header || null);
+}
+
+export async function steamDetails(env, id) {
+  const url = new URL(`${steamBase(env)}/api/appdetails`);
+  url.searchParams.set('appids', String(id));
+  url.searchParams.set('cc', 'ie');
+  url.searchParams.set('l', 'russian');
+  const res = await fetch(url).catch(() => null);
+  if (!res || !res.ok) return null;
+  const d = (await res.json().catch(() => null))?.[id]?.data;
+  if (!d) return null;
+  const meta = { site: 'Steam', steam_id: Number(id) };
+  if (d.developers?.length) meta.author = d.developers.slice(0, 2).join(', ');
+  if (d.genres?.length) meta.genres = d.genres.slice(0, 3).map((g) => g.description);
+  const year = Number((String(d.release_date?.date || '').match(/\b(19|20)\d{2}\b/) || [])[0]) || null;
+  if (d.release_date?.coming_soon) meta.coming_soon = true;
+  return {
+    type: 'game',
+    title: d.name,
+    original_title: null,
+    year,
+    description: stripHtml(d.short_description) || null,
+    poster_url: await steamCover(id, d.header_image),
+    url: `https://store.steampowered.com/app/${id}/`,
+    price: d.is_free ? 'Бесплатно' : d.price_overview?.final_formatted || null,
+    meta,
+    source: `steam:${id}`,
+  };
+}
+
+/** Игры нет в Steam: ссылка на поиск в Epic Games Store. */
+export function epicSearchUrl(title) {
+  return `https://store.epicgames.com/en-US/browse?q=${encodeURIComponent(title)}&sortBy=relevancy&sortDir=DESC`;
+}
+
 // ---------- ссылки ----------
 
 const CURRENCY = { UAH: '₴', USD: '$', EUR: '€', RUB: '₽', PLN: 'zł', GBP: '£', KZT: '₸' };
