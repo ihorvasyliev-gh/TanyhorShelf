@@ -341,7 +341,7 @@ function openDetails(item) {
   };
   const LINK_TEXT = { purchase: 'Открыть в магазине', event: 'Билеты', place: 'Сайт' };
   if (m.maps_url) addLink(m.maps_url, 'На карте', item.url ? 'btn btn--ghost' : 'btn');
-  addLink(item.url, LINK_TEXT[item.type] || 'Открыть ссылку');
+  addLink(item.url, item.type === 'game' && m.site ? `Открыть в ${m.site}` : LINK_TEXT[item.type] || 'Открыть ссылку');
   if (buttons.childElementCount) foot.append(buttons);
   frag.append(foot);
 

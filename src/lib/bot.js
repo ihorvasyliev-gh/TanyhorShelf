@@ -1,6 +1,8 @@
 // Логика бота: сообщения и нажатия кнопок.
 import { tg, allowedUsers, esc, button, trimTo } from './telegram.js';
-import { searchTmdb, tmdbDetails, searchBooks, bookDetails, itemFromLink, fetchPage } from './sources.js';
+import {
+  searchTmdb, tmdbDetails, searchBooks, bookDetails, itemFromLink, fetchPage, searchSteam, steamDetails, epicSearchUrl,
+} from './sources.js';
 import {
   recognizeImage, recognizeText, guessWithWebSearch, searchEvents, searchPlaces, searchProducts,
   downloadTelegramFile, downloadImage,
@@ -462,17 +464,23 @@ async function findForGuess(ctx, g) {
     .map(({ c }) => c);
 }
 
+const normTitle = (s) => String(s || '').toLowerCase().replace(/ё/g, 'е').replace(/[^\p{L}\p{N}]+/gu, ' ').trim();
+
 async function findCandidates(ctx, query, forced) {
   let candidates = [];
   if (forced === 'movie') candidates = await searchTmdb(ctx.env, query, 'movie', 6);
   else if (forced === 'series' || forced === 'anime') candidates = await searchTmdb(ctx.env, query, 'tv', 6);
   else if (forced === 'book') candidates = await searchBooks(ctx.env, query, 6);
+  else if (forced === 'game') candidates = await searchSteam(ctx.env, query, 6);
   else if (!forced) {
-    const [media, books] = await Promise.all([
+    const [media, books, games] = await Promise.all([
       searchTmdb(ctx.env, query, null, 5),
       searchBooks(ctx.env, query, 3),
+      searchSteam(ctx.env, query, 3),
     ]);
-    candidates = [...media.slice(0, 5), ...books.slice(0, 2)];
+    // Игру без подсказки «игра» показываем, только если название совпало точно.
+    const same = (t) => normTitle(t) === normTitle(query);
+    candidates = [...media.slice(0, 5), ...games.filter((g) => same(g.title)).slice(0, 1), ...books.slice(0, 2)];
   }
   if (forced === 'anime') candidates = candidates.map((c) => ({ ...c, type: 'anime' }));
   return candidates;
@@ -970,6 +978,11 @@ async function pick(ctx, { chatId, pid, choice, message, user }) {
       type: pending.forced || 'other', title: pending.query, url: pending.url || null,
       price: extra.price || null, meta: extra.store ? { site: extra.store } : {},
     };
+    // Игры нет в Steam: оставим ссылку на поиск в Epic Games Store.
+    if (data.type === 'game' && !data.url) {
+      data.url = epicSearchUrl(data.title);
+      data.meta = { ...data.meta, site: 'Epic Games Store' };
+    }
   } else {
     const c = pending.candidates[Number(choice)];
     if (!c) return null;
@@ -977,6 +990,7 @@ async function pick(ctx, { chatId, pid, choice, message, user }) {
     await tg(ctx.env, 'sendChatAction', { chat_id: chatId, action: 'typing' });
     if (c.kind === 'tmdb') data = await tmdbDetails(ctx.env, c.media, c.id);
     else if (c.kind === 'book') data = await bookDetails(ctx.env, c.id);
+    else if (c.kind === 'steam') data = await steamDetails(ctx.env, c.id);
     else if (c.kind === 'live') data = await liveItem(c);
     else if (c.kind === 'product') {
       // Страница магазина даёт картинку; название и цену берём из поиска (магазины часто прячут их от ботов).
