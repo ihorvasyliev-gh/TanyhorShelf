@@ -58,8 +58,33 @@ export async function searchTmdb(env, query, media = null, limit = 5, year = nul
 }
 
 /** Полная карточка фильма или сериала из TMDB. */
+const WATCH_REGION = 'IE';
+
+/**
+ * Где посмотреть легально в Ирландии (данные JustWatch через TMDB):
+ * подписка, бесплатно и с рекламой; если нигде нет — где взять в аренду или купить.
+ */
+export function watchProviders(data, region = WATCH_REGION) {
+  const r = data?.results?.[region];
+  if (!r) return null;
+  const names = (list) => (Array.isArray(list) ? list : [])
+    .slice()
+    .sort((a, b) => (a.display_priority ?? 99) - (b.display_priority ?? 99))
+    .map((p) => p.provider_name)
+    .filter(Boolean);
+  const uniq = (arr) => [...new Set(arr)];
+  const stream = uniq([...names(r.flatrate), ...names(r.free), ...names(r.ads)]).slice(0, 5);
+  const rent = stream.length ? [] : uniq([...names(r.rent), ...names(r.buy)]).slice(0, 3);
+  if (!stream.length && !rent.length) return null;
+  const out = { region };
+  if (stream.length) out.stream = stream;
+  if (rent.length) out.rent = rent;
+  if (r.link) out.link = r.link;
+  return out;
+}
+
 export async function tmdbDetails(env, media, id) {
-  const d = await tmdb(env, `/${media}/${id}`, { language: 'ru-RU' });
+  const d = await tmdb(env, `/${media}/${id}`, { language: 'ru-RU', append_to_response: 'watch/providers' });
   if (!d) return null;
   let overview = d.overview;
   if (!overview) {
@@ -69,6 +94,8 @@ export async function tmdbDetails(env, media, id) {
   const genres = (d.genres || []).map((g) => g.name).filter(Boolean);
   const meta = { genres };
   if (d.vote_average) meta.tmdb_rating = Math.round(d.vote_average * 10) / 10;
+  const watch = watchProviders(d['watch/providers']);
+  if (watch) meta.watch = watch;
 
   if (media === 'movie') {
     if (d.runtime) meta.runtime = d.runtime;

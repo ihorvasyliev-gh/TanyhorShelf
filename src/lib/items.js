@@ -266,6 +266,29 @@ export function canRefresh(item) {
   return Boolean(item?.url || /^(tmdb|gbooks|steam|youtube|link):/.test(item?.source || ''));
 }
 
+const WATCH_TYPES = new Set(['movie', 'series', 'anime']);
+
+/** Фильм, сериал или аниме: для них показываем, где посмотреть. */
+export function canWatch(item) {
+  return WATCH_TYPES.has(item?.type);
+}
+
+/** «Netflix, Prime Video» или «аренда: Apple TV» — где посмотреть легально в Ирландии. */
+export function watchText(m = {}) {
+  const w = m.watch;
+  if (!w) return '';
+  if (Array.isArray(w.stream) && w.stream.length) return w.stream.join(', ');
+  if (Array.isArray(w.rent) && w.rent.length) return `аренда: ${w.rent.join(', ')}`;
+  return '';
+}
+
+/** Ссылка «где смотреть»: страница TMDB с сервисами или поиск JustWatch по названию. */
+export function watchUrl(item, m = {}) {
+  if (m.watch?.link) return m.watch.link;
+  const q = item.original_title || item.title;
+  return q ? `https://www.justwatch.com/ie/search?q=${encodeURIComponent(q)}` : null;
+}
+
 /** Текст карточки в HTML-разметке Telegram. */
 export function cardText(item, siteUrl, { header } = {}) {
   const t = TYPES[item.type] || TYPES.other;
@@ -297,6 +320,8 @@ export function cardText(item, siteUrl, { header } = {}) {
   if (m.place_rating) details.push(`★ ${esc(m.place_rating)}`);
   if (details.length) lines.push(details.join(' · '));
   if (Array.isArray(m.genres) && m.genres.length) lines.push(esc(m.genres.join(', ')));
+  const watchLine = watchText(m);
+  if (watchLine) lines.push(`📺 ${esc(watchLine)}`);
 
   if (item.description) lines.push('', esc(trimTo(item.description, 350)));
   if (item.note) lines.push('', `📝 ${esc(item.note)}`);
@@ -307,6 +332,8 @@ export function cardText(item, siteUrl, { header } = {}) {
     : { purchase: 'магазин', event: 'билеты', place: 'сайт', game: 'магазин', video: 'видео' }[item.type] || 'источник';
   if (item.url) links.push(`<a href="${esc(item.url)}">${esc(linkName)}</a>`);
   if (m.maps_url) links.push(`<a href="${esc(m.maps_url)}">карта</a>`);
+  const watch = canWatch(item) ? watchUrl(item, m) : null;
+  if (watch) links.push(`<a href="${esc(watch)}">где смотреть</a>`);
   const cal = calendarUrl(item, m);
   if (cal) links.push(`<a href="${esc(cal)}">в календарь</a>`);
   if (siteUrl) {

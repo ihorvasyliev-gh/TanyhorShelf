@@ -1,6 +1,9 @@
 // Полка: читает /api/items и показывает карточки с фильтрами.
 // Все строки из базы вставляются только через textContent.
 
+/** Фильмы, сериалы и аниме: для них показываем, где посмотреть. */
+const WATCH_TYPES = new Set(['movie', 'series', 'anime']);
+
 const TYPES = {
   movie:    { label: 'Фильмы',  one: 'Фильм',   icon: '🎬' },
   series:   { label: 'Сериалы', one: 'Сериал',  icon: '📺' },
@@ -412,6 +415,11 @@ function openDetails(item, { fromHash = false } = {}) {
   const sub = subtitle(item);
   if (sub) info.append(el('p', 'details__sub', sub));
   if (Array.isArray(m.genres) && m.genres.length) info.append(el('p', 'details__genres', m.genres.join(', ')));
+  if (WATCH_TYPES.has(item.type)) {
+    const w = m.watch;
+    const line = w?.stream?.length ? w.stream.join(', ') : w?.rent?.length ? `аренда: ${w.rent.join(', ')}` : '';
+    if (line) info.append(el('p', 'details__genres', `📺 ${line}`));
+  }
   if (item.type === 'place' && m.address) info.append(el('p', 'details__genres', `📍 ${[m.address, m.city].filter(Boolean).join(', ')}`));
   if (item.type === 'place' && m.place_rating) info.append(el('p', 'details__genres', `★ ${m.place_rating}`));
   if (item.type === 'event' && m.ticket_date) {
@@ -448,6 +456,10 @@ function openDetails(item, { fromHash = false } = {}) {
     ? `Открыть в ${m.site}`
     : LINK_TEXT[item.type] || 'Открыть ссылку';
   addLink(item.url, btnText);
+  if (WATCH_TYPES.has(item.type)) {
+    const q = item.original_title || item.title;
+    addLink(m.watch?.link || `https://www.justwatch.com/ie/search?q=${encodeURIComponent(q)}`, 'Где посмотреть', 'btn btn--ghost');
+  }
   if (buttons.childElementCount) foot.append(buttons);
   frag.append(foot);
 
