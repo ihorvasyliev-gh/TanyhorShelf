@@ -2,7 +2,8 @@
 import { tg, allowedUsers, esc, button, trimTo } from './telegram.js';
 import { searchTmdb, tmdbDetails, searchBooks, bookDetails, itemFromLink, fetchPage } from './sources.js';
 import {
-  recognizeImage, recognizeText, guessWithWebSearch, searchEvents, searchPlaces, downloadTelegramFile, downloadImage,
+  recognizeImage, recognizeText, guessWithWebSearch, searchEvents, searchPlaces, searchProducts,
+  downloadTelegramFile, downloadImage,
 } from './vision.js';
 import {
   TYPES, STATUSES, statusLabel, insertItem, getItem, updateItem, deleteItem, listItems,
@@ -292,6 +293,7 @@ async function webSearchFromPending(ctx, chatId, pending, message) {
       chat_id: chatId, message_id: msgId, text: '🔎 Ищу в интернете, это может занять до минуты…',
     });
   }
+  if (web.mode === 'products') return productSearchFromPending(ctx, chatId, pending, msgId);
   let image = null;
   if (web.fileId) image = await downloadTelegramFile(ctx.env, web.fileId);
   else if (web.imageUrl) image = await downloadImage(web.imageUrl);
@@ -300,6 +302,47 @@ async function webSearchFromPending(ctx, chatId, pending, message) {
     return finishStatus(ctx, chatId, msgId, 'В интернете тоже не нашёл. Попробуйте описать по-другому или напишите название.');
   }
   return offerGuess(ctx, chatId, seen, { statusId: msgId, url: pending.url, fromWeb: true });
+}
+
+/** Ссылка на поиск в магазине, если модель узнала магазин (пока только Amazon). */
+function storeSearchUrl(store, title) {
+  if (!store || !/^[a-z0-9.-]+\.[a-z]{2,}$/.test(store) || !/(^|\.)amazon\./.test(store)) return null;
+  return `https://www.${store.replace(/^www\./, '')}/s?k=${encodeURIComponent(title)}`;
+}
+
+/** Товар со скриншота: цена со скрина, ссылку можно поискать кнопкой. */
+function offerPurchase(ctx, chatId, seen, { statusId = null, url = null } = {}) {
+  const extra = { price: seen.price || null, store: seen.store || null };
+  const details = [seen.price, seen.store].filter(Boolean).map(esc).join(' · ');
+  const intro = `Похоже, это <b>${esc(seen.title)}</b>${details ? ` (${details})` : ''}. Добавить на полку?`;
+  return offerCandidates(ctx, chatId, {
+    query: seen.title, forced: 'purchase', candidates: [], intro, editMessageId: statusId, extra,
+    url: url || storeSearchUrl(seen.store, seen.title),
+    web: url ? null : { mode: 'products', text: [seen.title, seen.store].filter(Boolean).join(' ') },
+  });
+}
+
+/** Похожи ли названия: есть общее слово от 4 букв. */
+function sameProduct(a, b) {
+  const words = (s) => new Set(String(s || '').toLowerCase().split(/[^\p{L}\p{N}]+/u).filter((w) => w.length >= 4));
+  const wb = words(b);
+  return [...words(a)].some((w) => wb.has(w));
+}
+
+/** Кнопка «найти ссылку на товар»: Claude ищет страницы магазинов. */
+async function productSearchFromPending(ctx, chatId, pending, msgId) {
+  const res = await searchProducts(ctx.env, pending.web.text);
+  const found = res.results || [];
+  const candidates = found.map((r) => ({
+    kind: 'product', type: 'purchase', title: r.title, data: r,
+    label: `🛍️ ${[r.store, r.price].filter(Boolean).join(' · ') || trimTo(r.title, 40)}`,
+  }));
+  const intro = candidates.length
+    ? `Нашёл, где купить:\n\n${found.map((r, i) => `${i + 1}. <b>${esc(trimTo(r.title, 90))}</b>${[r.store, r.price].filter(Boolean).length ? ` — ${esc([r.store, r.price].filter(Boolean).join(' · '))}` : ''}`).join('\n')}\n\nКакую ссылку прикрепить?`
+    : `Не нашёл ссылок на «${esc(trimTo(pending.query, 80))}». Добавить без ссылки?`;
+  return offerCandidates(ctx, chatId, {
+    query: pending.query, forced: 'purchase', candidates, intro, url: pending.url, extra: pending.extra, editMessageId: msgId,
+  });
 }
 
 /** Одна догадка модели → совпадения в базах; ближайшие по году сверху. */
@@ -347,10 +390,10 @@ async function findCandidates(ctx, query, forced) {
 
 /** Показать варианты кнопками (или обновить сообщение editMessageId). */
 async function offerCandidates(ctx, chatId, {
-  query, forced, candidates, intro, url = null, editMessageId = null, web = null, noRaw = false,
+  query, forced, candidates, intro, url = null, editMessageId = null, web = null, noRaw = false, extra = null,
 }) {
   if (web && !ctx.env.ANTHROPIC_API_KEY) web = null;
-  const pid = await savePending(ctx.db, chatId, { query, forced, candidates, url, web });
+  const pid = await savePending(ctx.db, chatId, { query, forced, candidates, url, web, extra });
   const rows = candidates.map((c, i) => {
     const icon = (TYPES[c.type] || TYPES.other).icon;
     const extra = [c.year, c.author].filter(Boolean).join(', ');
@@ -358,7 +401,10 @@ async function offerCandidates(ctx, chatId, {
     return [button(trimTo(text, 60), `pk:${pid}:${i}`)];
   });
   // Поиск в интернете дороже (несколько центов), поэтому только по кнопке.
-  if (web) rows.push([button('🔎 Нет нужного — поискать в интернете', `pk:${pid}:web`)]);
+  if (web) {
+    const label = web.mode === 'products' ? '🔎 Найти ссылку на товар' : '🔎 Нет нужного — поискать в интернете';
+    rows.push([button(label, `pk:${pid}:web`)]);
+  }
   const rawType = TYPES[forced] || TYPES.other;
   if (!noRaw) rows.push([button(`✍️ Добавить как есть (${rawType.one.toLowerCase()})`, `pk:${pid}:raw`)]);
   rows.push([button('Отмена', `pk:${pid}:x`)]);
@@ -438,6 +484,7 @@ async function offerGuess(ctx, chatId, seen, { statusId = null, url = null, web 
   if (top === 'event' || top === 'place') {
     return liveSearchAndOffer(ctx, chatId, top, [seen.title, seen.visible_text].filter(Boolean).join('. '), { statusId, url });
   }
+  if (top === 'purchase') return offerPurchase(ctx, chatId, seen, { statusId, url });
   const guesses = (seen.candidates?.length ? seen.candidates : [{ type: seen.type, title: seen.title, year: seen.year, author: seen.author }])
     .filter((g) => g.title && g.type !== 'event' && g.type !== 'place');
 
@@ -622,7 +669,11 @@ async function pick(ctx, { chatId, pid, choice, message, user }) {
 
   let data = null;
   if (choice === 'raw') {
-    data = { type: pending.forced || 'other', title: pending.query, url: pending.url || null };
+    const extra = pending.extra || {};
+    data = {
+      type: pending.forced || 'other', title: pending.query, url: pending.url || null,
+      price: extra.price || null, meta: extra.store ? { site: extra.store } : {},
+    };
   } else {
     const c = pending.candidates[Number(choice)];
     if (!c) return null;
@@ -630,6 +681,17 @@ async function pick(ctx, { chatId, pid, choice, message, user }) {
     if (c.kind === 'tmdb') data = await tmdbDetails(ctx.env, c.media, c.id);
     else if (c.kind === 'book') data = await bookDetails(ctx.env, c.id);
     else if (c.kind === 'live') data = await liveItem(c);
+    else if (c.kind === 'product') {
+      // Страница магазина даёт картинку; название и цену берём из поиска (магазины часто прячут их от ботов).
+      let page = await itemFromLink(ctx.env, c.data.url);
+      // Если магазин вместо товара отдал заглушку (капча), её описание и картинку не берём.
+      if (!sameProduct(page.title, c.title)) page = { ...page, description: null, poster_url: null, price: null };
+      data = {
+        ...page, type: 'purchase', title: c.title,
+        price: c.data.price || page.price || pending.extra?.price || null,
+        meta: { site: c.data.store || page.meta?.site },
+      };
+    }
     if (data && pending.forced === 'anime') data.type = 'anime';
     if (!data) data = { type: c.type, title: c.title, year: c.year, meta: c.author ? { author: c.author } : {} };
   }

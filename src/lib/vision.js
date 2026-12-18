@@ -32,8 +32,10 @@ const SCHEMA = {
           original_title: { type: 'string', description: 'Original or English title, empty if the same' },
           year: { type: 'integer', description: 'Release year, 0 if unknown' },
           author: { type: 'string', description: 'Book author, empty if not a book' },
+          price: { type: 'string', description: 'For a product: the price exactly as shown, with currency; else empty' },
+          store: { type: 'string', description: 'For a product: shop domain if recognizable, like amazon.co.uk; else empty' },
         },
-        required: ['type', 'title', 'original_title', 'year', 'author'],
+        required: ['type', 'title', 'original_title', 'year', 'author', 'price', 'store'],
         additionalProperties: false,
       },
     },
@@ -46,13 +48,15 @@ const SCHEMA = {
 
 const GUESS_FORMAT = `Reply with ONLY a JSON object, no prose:
 {"candidates":[{"type":"movie|series|anime|book|game|purchase|event|place|unknown","title":"exact title",
-  "original_title":"original or English title, or empty","year":release year or 0,"author":"book author or empty"}],
+  "original_title":"original or English title, or empty","year":release year or 0,"author":"book author or empty",
+  "price":"for a product, the price as shown with currency, or empty","store":"for a product, shop domain like amazon.co.uk, or empty"}],
  "confidence":number from 0 to 1 for the first candidate,
  "visible_text":"short summary of the text visible in the image, or empty"}
 Put the most likely candidate first and add other plausible ones, up to 5 in total.
 If the user names a type ("сериал", "фильм", "книга", "аниме"), every candidate must be of that type.
 Use type "event" for a live event (concert, theatre play, musical, stand-up, exhibition, festival): "title" is the performer or show name.
 Use type "place" for a restaurant, cafe, bar or other place to eat or drink: "title" is its name.
+Use type "purchase" for a product to buy (a shop page, a listing, a product photo): "title" is the product name with brand and model.
 If nothing fits, return an empty list.`;
 
 const IMAGE_INTRO = `You help two people keep a shared list of things to watch, read, play or buy.
@@ -122,6 +126,8 @@ function normalize(result) {
       original_title: clean(c?.original_title) || null,
       year: toYear(c?.year),
       author: clean(c?.author) || null,
+      price: clean(c?.price).slice(0, 40) || null,
+      store: clean(c?.store).toLowerCase().replace(/^https?:\/\//, '').replace(/\/.*$/, '').slice(0, 60) || null,
     }));
   } else {
     // Старый формат (Workers AI): одно название и альтернативы того же типа.
@@ -141,6 +147,8 @@ function normalize(result) {
   }).slice(0, 5);
   const top = candidates[0] || { type: 'unknown', title: '', year: null, author: null };
   return {
+    price: top.price || null,
+    store: top.store || null,
     type: top.type,
     title: top.title,
     alt_titles: candidates.slice(1).map((c) => c.title),
@@ -339,6 +347,30 @@ async function searchLive(env, prompt, label) {
     console.log(`${label} search failed: ${err && err.status || ''} ${err && err.message || err}`);
     return { error: 'failed' };
   }
+}
+
+function productsPrompt(query) {
+  return `Two friends keep a shared wishlist. They want to buy this product:
+"${query}"
+Use web search to find pages where this exact product can be bought, preferably in Ireland or the EU (Amazon, the brand's own shop, big retailers).
+Reply with ONLY a JSON object, no prose:
+{"products":[{"title":"product name as on the page","store":"shop name","url":"direct product page URL","price":"price with currency as on the page, or empty"}]}
+At most 5, best match first. Only real product pages, no search result pages.`;
+}
+
+function normalizeProducts(raw) {
+  const list = Array.isArray(raw?.products) ? raw.products : [];
+  const clean = (v, n = 150) => String(v || '').replace(/\s+/g, ' ').trim().slice(0, n);
+  return list.map((p) => {
+    const url = clean(p.url, 500);
+    return { title: clean(p.title), store: clean(p.store, 60) || null, url: /^https?:\/\//i.test(url) ? url : null, price: clean(p.price, 40) || null };
+  }).filter((p) => p.title && p.url).slice(0, 5);
+}
+
+/** Найти, где купить товар: ссылки на страницы магазинов. Нужен ANTHROPIC_API_KEY. */
+export async function searchProducts(env, query) {
+  const res = await searchLive(env, productsPrompt(String(query).slice(0, 500)), 'products');
+  return res.error ? res : { results: normalizeProducts(res.raw) };
 }
 
 /** «концерт Hozier в Дублине» → ближайшие события с датами. Нужен ANTHROPIC_API_KEY. */
