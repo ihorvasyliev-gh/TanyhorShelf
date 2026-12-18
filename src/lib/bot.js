@@ -35,6 +35,38 @@ const END = String.raw`(?=[\s:,.!?—-]|$)`; // \b не работает с ки
 const EVENT_RE = new RegExp(`${LEAD}(концерт|театр|спектакл|мюзикл|стендап|stand-?up|выставк|фестивал|опер[аеуы]${END}|балет|событи|ивент|concert|gig${END})`, 'i');
 const PLACE_RE = new RegExp(`${LEAD}(ресторан|кафе${END}|бар(?:ы|е)?${END}|паб${END}|кофейн|пекарн|поесть|покушать|пожрать|пообедать|поужинать|позавтракать|бранч|restaurant|cafe${END})`, 'i');
 
+// «мстители доктор дум в арк синема», «сходим в кино на Дюну»: это поход в кино, а не часть названия.
+const CINEMA_WORDS = String.raw`(?:синем[аеуы]|cinema|кинотеатр\p{L}*|кино|imax|аймакс\p{L}*|omniplex|омниплекс\p{L}*|odeon|одеон\p{L}*|vue|cineworld|синеворлд\p{L}*|lighthouse|лайтхаус\p{L}*|gate|гейт\p{L}*)`;
+const CINEMA_TAIL_RE = new RegExp(String.raw`\s+(?:в|во|at|in)\s+((?:[\p{L}\d'’&.-]+\s+){0,3}?${CINEMA_WORDS}(?:\s+[\p{L}\d'’&.-]+){0,3})\s*$`, 'iu');
+const CINEMA_HEAD_RE = /^(?:(?:хочу|хотим|сходить|сходим|пойти|пойдём|пойдем|идём|идем|билеты|купили|взяли)\s+)*(?:в|во)\s+(?:кино|кинотеатр)\s+(?:на\s+)?/iu;
+const VENUES = [
+  [/^(арк|arc)/i, 'Arc Cinema'], [/^(омниплекс|omniplex)/i, 'Omniplex'], [/^(одеон|odeon)/i, 'ODEON'],
+  [/^(аймакс|imax)/i, 'IMAX'], [/^(синеворлд|cineworld)/i, 'Cineworld'], [/^(лайтхаус|lighthouse)/i, 'Lighthouse Cinema'],
+  [/^(гейт|gate)/i, 'The Gate Cinema'], [/^vue/i, 'Vue'],
+];
+
+/** «арк синема в корке» → «Arc Cinema, корке» не нужно: берём известное название или текст как есть. */
+function venueName(text) {
+  const t = String(text || '').trim();
+  if (!t || /^(кино|кинотеатр\p{L}*|cinema)$/iu.test(t)) return '';
+  const title = (v) => v.replace(/(^|\s)\p{Ll}/gu, (c) => c.toUpperCase());
+  for (const [re, name] of VENUES) {
+    if (!re.test(t)) continue;
+    // «omniplex mahon point» → «Omniplex Mahon Point»; слова вроде «синема» уже в названии.
+    const rest = t.split(/\s+/).slice(1).filter((w) => !new RegExp(`^${CINEMA_WORDS}$`, 'iu').test(w)).join(' ');
+    return trimTo(rest ? `${name} ${title(rest)}` : name, 60);
+  }
+  return trimTo(title(t), 60);
+}
+
+/** Текст → { query, venue } если это поход в кино, иначе null. */
+function cinemaIntent(text) {
+  if (CINEMA_HEAD_RE.test(text)) return { query: text.replace(CINEMA_HEAD_RE, '').trim(), venue: '' };
+  const tail = text.match(CINEMA_TAIL_RE);
+  if (tail && tail.index > 0) return { query: text.slice(0, tail.index).trim(), venue: venueName(tail[1]) };
+  return null;
+}
+
 const LIST_TYPES = {
   фильмы: 'movie', фильм: 'movie', сериалы: 'series', сериал: 'series', аниме: 'anime',
   книги: 'book', книга: 'book', игры: 'game', игра: 'game', покупки: 'purchase', покупка: 'purchase',
@@ -58,6 +90,7 @@ const HELP = [
   '• Под каждой карточкой кнопки: статус, тип, удаление.',
   '• Ответьте на карточку текстом, и это станет заметкой. Ответ числом от 1 до 10 ставит оценку, «-» стирает заметку.',
   '• Нажали «Есть билеты» у события? Я спрошу дату и время, а на сайте появится кнопка «В календарь».',
+  '• Идёте в кино: <i>Мстители: Доктор Дум в Arc Cinema</i> или <i>в кино на Дюну</i>. Найду фильм и спрошу сеанс.',
   '',
   '<b>Меню</b>',
   '• /menu — полка по категориям, кнопками.',
@@ -187,7 +220,14 @@ async function searchAndOffer(ctx, chatId, user, rawText) {
 
   let query = rawText;
   let forced = null;
+  const cinema = cinemaIntent(rawText);
+  if (cinema?.query) {
+    query = cinema.query;
+    forced = 'movie';
+    ctx.cinema = { venue: cinema.venue };
+  }
   for (const [re, type] of PREFIXES) {
+    if (cinema) break;
     if (re.test(query)) {
       forced = type;
       query = query.replace(re, '').trim();
@@ -196,6 +236,8 @@ async function searchAndOffer(ctx, chatId, user, rawText) {
   }
   if (!query) return say(ctx, chatId, 'А название?');
   query = trimTo(query, 200);
+  // Для угадывания и веб-поиска кинотеатр в тексте только мешает.
+  if (cinema) rawText = `фильм ${query}`;
 
   // Описание словами: просим Claude понять, о чём речь (если он подключён).
   const canGuess = ctx.env.ANTHROPIC_API_KEY && !['game', 'purchase', 'other'].includes(forced);
@@ -326,6 +368,7 @@ async function liveItem(c) {
 /** Кнопка «поискать в интернете»: Claude ищет по описанию (и картинке, если была). */
 async function webSearchFromPending(ctx, chatId, pending, message) {
   const web = pending.web;
+  if (pending.extra?.cinema) ctx.cinema = pending.extra.cinema;
   const msgId = message?.message_id || null;
   if (!web) return null;
   if (msgId) {
@@ -433,6 +476,7 @@ async function offerCandidates(ctx, chatId, {
   query, forced, candidates, intro, url = null, editMessageId = null, web = null, noRaw = false, extra = null,
 }) {
   if (web && !ctx.env.ANTHROPIC_API_KEY) web = null;
+  if (ctx.cinema) extra = { ...(extra || {}), cinema: ctx.cinema };
   const pid = await savePending(ctx.db, chatId, { query, forced, candidates, url, web, extra });
   const rows = candidates.map((c, i) => {
     const icon = (TYPES[c.type] || TYPES.other).icon;
@@ -637,12 +681,13 @@ async function ticketsScreen(ctx) {
   const items = await upcomingTickets(ctx.db);
   const rows = items.map((it) => {
     const m = parseMeta(it.meta);
-    return [button(trimTo(`🎫 ${formatDate(m.ticket_date, false)}${m.ticket_time ? ` ${m.ticket_time}` : ''} · ${it.title}`, 60), `op:${it.id}`)];
+    const icon = it.type === 'event' ? '🎫' : '🍿';
+    return [button(trimTo(`${icon} ${formatDate(m.ticket_date, false)}${m.ticket_time ? ` ${m.ticket_time}` : ''} · ${it.title}`, 60), `op:${it.id}`)];
   });
   rows.push([button('← Меню', 'mn:home')]);
   const text = items.length
     ? '<b>🎫 Наши билеты</b>\n\nБлижайшие сверху. Нажмите, чтобы открыть карточку и добавить в календарь.'
-    : '<b>🎫 Наши билеты</b>\n\nПока нет билетов с датой. Нажмите «Есть билеты» у события, и я спрошу дату.';
+    : '<b>🎫 Наши билеты</b>\n\nПока нет билетов с датой. Нажмите «Есть билеты» у события или «🎫 Билеты в кино» у фильма, и я спрошу дату.';
   return { text, keyboard: { inline_keyboard: rows } };
 }
 
@@ -676,23 +721,31 @@ async function askTicketDate(ctx, chatId, item) {
   if (oneDay) rows.push([button(`📅 ${formatDate(m.date)}${m.time ? `, ${m.time}` : ''}`, `tq:${pid}:d`)]);
   rows.push([button('Пропустить', `tq:${pid}:x`)]);
   const range = eventLine(m);
-  const text = [
+  const isEvent = item.type === 'event';
+  const text = (isEvent ? [
     `🎟 На какую дату и время билеты на <b>${esc(item.title)}</b>?`,
     range ? `<i>${esc(range)}</i>` : '',
     '',
     oneDay ? 'Нажмите на дату ниже или напишите время, например <i>19:30</i>.' : 'Напишите, например: <i>25.07 19:30</i> или <i>25 июля в 19:00</i>.',
-  ].filter((l, i) => l || i === 2).join('\n');
+  ] : [
+    `🍿 На какой сеанс билеты на <b>${esc(item.title)}</b>${m.venue ? ` в ${esc(m.venue)}` : ''}?`,
+    '',
+    `Напишите дату и время, например <i>20.12 19:30</i> или <i>в субботу в 20:00</i>.${m.venue ? '' : ' Можно сразу с кинотеатром: <i>20.12 19:30 Arc Cinema</i>.'}`,
+  ]).filter((l, i) => l || i === 2 || (!isEvent && i === 1)).join('\n');
   const res = await say(ctx, chatId, text, { reply_markup: { inline_keyboard: rows } });
   if (res?.result?.message_id) await updatePending(ctx.db, pid, { ticket: item.id, msgId: res.result.message_id });
   return res;
 }
 
-async function saveTicket(ctx, chatId, item, { date, time }) {
+async function saveTicket(ctx, chatId, item, { date, time, rest = '' }) {
   const meta = { ...parseMeta(item.meta), ticket_date: date, ticket_time: time || null };
+  const isEvent = item.type === 'event';
+  if (!isEvent && venueName(rest)) meta.venue = venueName(rest);
   const fields = { meta: JSON.stringify(meta) };
-  if (item.status === 'want') fields.status = 'in_progress';
+  if (isEvent && item.status === 'want') fields.status = 'in_progress';
   const updated = await updateItem(ctx.db, item.id, fields);
-  return sendCard(ctx, chatId, updated, { header: `🎫 Записал: билеты на ${esc(ticketLine(meta))}. Кнопка «в календарь» в карточке и на сайте.` });
+  const what = [ticketLine(meta), !isEvent && meta.venue].filter(Boolean).join(', ');
+  return sendCard(ctx, chatId, updated, { header: `🎫 Записал: ${isEvent ? 'билеты' : 'сеанс'} на ${esc(what)}. Кнопка «в календарь» в карточке и на сайте.` });
 }
 
 async function onTicketChoice(ctx, message, pid, choice) {
@@ -885,7 +938,15 @@ async function pick(ctx, { chatId, pid, choice, message, user }) {
   }
 
   const who = user || { id: null, name: null };
-  const { item, duplicate } = await insertItem(ctx.db, data, who);
+  const cinema = pending.extra?.cinema;
+  if (cinema && cinema.venue) data.meta = { ...(data.meta || {}), venue: cinema.venue };
+  let { item, duplicate } = await insertItem(ctx.db, data, who);
+  if (cinema && duplicate && cinema.venue) {
+    item = await updateItem(ctx.db, item.id, { meta: JSON.stringify({ ...parseMeta(item.meta), venue: cinema.venue }) });
+  }
   await removeChoices();
-  return sendCard(ctx, chatId, item, { header: duplicate ? 'Это уже есть на полке:' : '✅ Добавлено' });
+  await sendCard(ctx, chatId, item, { header: duplicate ? 'Это уже есть на полке:' : '✅ Добавлено' });
+  // Идём в кино: сразу спросим сеанс.
+  if (cinema) return askTicketDate(ctx, chatId, item);
+  return null;
 }
