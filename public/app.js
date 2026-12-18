@@ -178,7 +178,7 @@ function statusLabel(item) {
 
 function eventDate(item) {
   const m = item.meta || {};
-  return m.end_date || m.date || '';
+  return m.ticket_date || m.end_date || m.date || '';
 }
 
 function isPast(item) {
@@ -189,8 +189,9 @@ function byEventDate(a, b) {
   const pa = isPast(a);
   const pb = isPast(b);
   if (pa !== pb) return pa ? 1 : -1;
-  const da = (a.meta || {}).date || '9999';
-  const db = (b.meta || {}).date || '9999';
+  const start = (m) => (m.ticket_date ? `${m.ticket_date} ${m.ticket_time || ''}` : m.date) || '9999';
+  const da = start(a.meta || {});
+  const db = start(b.meta || {});
   return pa ? db.localeCompare(da) : da.localeCompare(db);
 }
 
@@ -204,6 +205,11 @@ function shortDate(iso) {
 function subtitle(item) {
   const m = item.meta || {};
   const parts = [];
+  if (item.type === 'event' && m.ticket_date) {
+    parts.push(`🎫 ${shortDate(m.ticket_date)}${m.ticket_time ? `, ${m.ticket_time}` : ''}`);
+    if (m.venue || m.city) parts.push([m.venue, m.city].filter(Boolean).join(', '));
+    return parts.join(' · ');
+  }
   if (item.type === 'event') {
     const when = [shortDate(m.date), m.end_date && m.end_date !== m.date ? `– ${shortDate(m.end_date)}` : ''].filter(Boolean).join(' ');
     if (when) parts.push(m.time ? `${when}, ${m.time}` : when);
@@ -299,11 +305,16 @@ function openDetails(item) {
   if (Array.isArray(m.genres) && m.genres.length) info.append(el('p', 'details__genres', m.genres.join(', ')));
   if (item.type === 'place' && m.address) info.append(el('p', 'details__genres', `📍 ${[m.address, m.city].filter(Boolean).join(', ')}`));
   if (item.type === 'place' && m.place_rating) info.append(el('p', 'details__genres', `★ ${m.place_rating}`));
+  if (item.type === 'event' && m.ticket_date) {
+    const range = [shortDate(m.date), m.end_date && m.end_date !== m.date ? `– ${shortDate(m.end_date)}` : ''].filter(Boolean).join(' ');
+    if (range) info.append(el('p', 'details__genres', `Идёт: ${range}`));
+  }
   if (isPast(item)) info.append(el('p', 'details__genres', 'Уже прошло'));
   if (item.rating) info.append(el('p', 'details__rating', `Оценка: ${item.rating}/10`));
   head.append(info);
   frag.append(head);
 
+  if (item.type === 'event' && m.ticket_date) frag.append(ticketBox(item, m));
   if (item.description) frag.append(el('p', 'details__desc', item.description));
   if (item.note) {
     const note = el('blockquote', 'details__note', item.note);
@@ -334,6 +345,87 @@ function openDetails(item) {
 }
 
 // ---------- helpers ----------
+
+// ---------- билеты в календарь ----------
+
+const pad2 = (n) => String(n).padStart(2, '0');
+
+/** Начало и конец события: время местное (Дублин), по умолчанию 2 часа; без времени — весь день. */
+function ticketSpan(m) {
+  const [y, mo, d] = m.ticket_date.split('-').map(Number);
+  if (!m.ticket_time) {
+    const next = new Date(Date.UTC(y, mo - 1, d + 1));
+    return { allDay: true, start: m.ticket_date.replace(/-/g, ''), end: next.toISOString().slice(0, 10).replace(/-/g, '') };
+  }
+  const [h, mi] = m.ticket_time.split(':').map(Number);
+  const end = new Date(Date.UTC(y, mo - 1, d, h + 2, mi));
+  const stamp = (t) => `${t.getUTCFullYear()}${pad2(t.getUTCMonth() + 1)}${pad2(t.getUTCDate())}T${pad2(t.getUTCHours())}${pad2(t.getUTCMinutes())}00`;
+  return { allDay: false, start: stamp(new Date(Date.UTC(y, mo - 1, d, h, mi))), end: stamp(end) };
+}
+
+function googleCalendarUrl(item, m) {
+  const span = ticketSpan(m);
+  const q = new URLSearchParams({
+    action: 'TEMPLATE', text: item.title, dates: `${span.start}/${span.end}`, ctz: 'Europe/Dublin',
+    location: [m.venue, m.city].filter(Boolean).join(', '),
+    details: [item.url ? `Билеты: ${item.url}` : '', item.description || ''].filter(Boolean).join('\n\n').slice(0, 900),
+  });
+  return `https://calendar.google.com/calendar/render?${q}`;
+}
+
+const icsText = (v) => String(v || '').replace(/[\\;,]/g, (c) => `\\${c}`).replace(/\r?\n/g, '\\n');
+
+/** .ics для Apple Календаря, Outlook и других. */
+function downloadIcs(item, m) {
+  const span = ticketSpan(m);
+  const now = new Date().toISOString().replace(/[-:]/g, '').replace(/\.\d+/, '');
+  const when = span.allDay
+    ? [`DTSTART;VALUE=DATE:${span.start}`, `DTEND;VALUE=DATE:${span.end}`]
+    : [`DTSTART;TZID=Europe/Dublin:${span.start}`, `DTEND;TZID=Europe/Dublin:${span.end}`];
+  const lines = [
+    'BEGIN:VCALENDAR', 'VERSION:2.0', 'PRODID:-//Shelf//Tickets//RU', 'CALSCALE:GREGORIAN', 'METHOD:PUBLISH',
+    'BEGIN:VTIMEZONE', 'TZID:Europe/Dublin',
+    'BEGIN:STANDARD', 'DTSTART:19701025T020000', 'RRULE:FREQ=YEARLY;BYMONTH=10;BYDAY=-1SU', 'TZOFFSETFROM:+0100', 'TZOFFSETTO:+0000', 'TZNAME:GMT', 'END:STANDARD',
+    'BEGIN:DAYLIGHT', 'DTSTART:19700329T010000', 'RRULE:FREQ=YEARLY;BYMONTH=3;BYDAY=-1SU', 'TZOFFSETFROM:+0000', 'TZOFFSETTO:+0100', 'TZNAME:IST', 'END:DAYLIGHT',
+    'END:VTIMEZONE',
+    'BEGIN:VEVENT', `UID:shelf-${item.id}-${span.start}@shelf`, `DTSTAMP:${now}`, ...when,
+    `SUMMARY:${icsText(item.title)}`,
+    `LOCATION:${icsText([m.venue, m.city].filter(Boolean).join(', '))}`,
+    `DESCRIPTION:${icsText([item.url ? `Билеты: ${item.url}` : '', item.description || ''].filter(Boolean).join('\n\n'))}`,
+    ...(safeUrl(item.url) ? [`URL:${safeUrl(item.url)}`] : []),
+    'BEGIN:VALARM', 'TRIGGER:-PT3H', 'ACTION:DISPLAY', `DESCRIPTION:${icsText(item.title)}`, 'END:VALARM',
+    'END:VEVENT', 'END:VCALENDAR',
+  ];
+  const blob = new Blob([lines.join('\r\n') + '\r\n'], { type: 'text/calendar;charset=utf-8' });
+  const a = document.createElement('a');
+  a.href = URL.createObjectURL(blob);
+  a.download = `${item.title.replace(/[^\p{L}\p{N}]+/gu, '-').replace(/^-|-$/g, '').slice(0, 60) || 'event'}.ics`;
+  document.body.append(a);
+  a.click();
+  a.remove();
+  setTimeout(() => URL.revokeObjectURL(a.href), 5000);
+}
+
+function ticketBox(item, m) {
+  const box = el('div', 'ticket');
+  const [y, mo, d] = m.ticket_date.split('-').map(Number);
+  const when = `${d} ${MONTHS[mo - 1]} ${y}${m.ticket_time ? `, ${m.ticket_time}` : ''}`;
+  const info = el('div', 'ticket__info');
+  info.append(el('span', 'ticket__label', '🎫 Наши билеты'));
+  info.append(el('strong', 'ticket__when', when));
+  box.append(info);
+  const actions = el('div', 'ticket__actions');
+  const g = el('a', 'btn', '📅 Google Календарь');
+  g.href = googleCalendarUrl(item, m);
+  g.target = '_blank';
+  g.rel = 'noopener noreferrer';
+  const ics = el('button', 'btn btn--ghost', '⬇ .ics (Apple, Outlook)');
+  ics.type = 'button';
+  ics.addEventListener('click', () => downloadIcs(item, m));
+  actions.append(g, ics);
+  box.append(actions);
+  return box;
+}
 
 function el(tag, className, text) {
   const n = document.createElement(tag);

@@ -38,6 +38,35 @@ export function eventLine(meta, { withYear = true } = {}) {
   return [when ? `${when}${time}` : '', where].filter(Boolean).join(' · ');
 }
 
+/** Ссылка «добавить в Google Календарь» для билетов (время местное, Дублин). */
+export function calendarUrl(item, m) {
+  if (!m.ticket_date) return null;
+  const d = m.ticket_date.replace(/-/g, '');
+  let dates;
+  if (m.ticket_time) {
+    const [h, min] = m.ticket_time.split(':').map(Number);
+    const end = new Date(Date.UTC(+d.slice(0, 4), +d.slice(4, 6) - 1, +d.slice(6, 8), h + 2, min));
+    const pad = (n) => String(n).padStart(2, '0');
+    const endStr = `${end.getUTCFullYear()}${pad(end.getUTCMonth() + 1)}${pad(end.getUTCDate())}T${pad(end.getUTCHours())}${pad(end.getUTCMinutes())}00`;
+    dates = `${d}T${pad(h)}${pad(min)}00/${endStr}`;
+  } else {
+    const next = new Date(Date.UTC(+d.slice(0, 4), +d.slice(4, 6) - 1, +d.slice(6, 8) + 1));
+    dates = `${d}/${next.toISOString().slice(0, 10).replace(/-/g, '')}`;
+  }
+  const q = new URLSearchParams({
+    action: 'TEMPLATE', text: item.title, dates, ctz: 'Europe/Dublin',
+    location: [m.venue, m.city].filter(Boolean).join(', '),
+    details: [item.url ? `Билеты: ${item.url}` : '', item.description || ''].filter(Boolean).join('\n\n').slice(0, 900),
+  });
+  return `https://calendar.google.com/calendar/render?${q}`;
+}
+
+/** «25 июля 2027, 19:30» для билетов. */
+export function ticketLine(m) {
+  if (!m.ticket_date) return '';
+  return `${formatDate(m.ticket_date)}${m.ticket_time ? `, ${m.ticket_time}` : ''}`;
+}
+
 export function statusLabel(type, status) {
   if (status === 'done') return DONE[type] || 'Готово';
   if (status === 'in_progress') return PROGRESS[type] || 'В процессе';
@@ -91,13 +120,23 @@ export function deleteItem(db, id) {
   return db.prepare('DELETE FROM items WHERE id = ?').bind(id).run();
 }
 
-export async function listItems(db, { type = null, status = null, limit = 15 } = {}) {
+export async function listItems(db, { type = null, status = null, limit = 15, offset = 0 } = {}) {
   const where = [];
   const args = [];
   if (type) { where.push('type = ?'); args.push(type); }
   if (status) { where.push('status = ?'); args.push(status); }
-  const sql = `SELECT id, type, title, year, status, meta FROM items ${where.length ? `WHERE ${where.join(' AND ')}` : ''} ORDER BY created_at DESC, id DESC LIMIT ?`;
-  const { results } = await db.prepare(sql).bind(...args, limit).all();
+  const sql = `SELECT id, type, title, year, status, meta FROM items ${where.length ? `WHERE ${where.join(' AND ')}` : ''} ORDER BY created_at DESC, id DESC LIMIT ? OFFSET ?`;
+  const { results } = await db.prepare(sql).bind(...args, limit, offset).all();
+  return results;
+}
+
+/** События с купленными билетами, ближайшие сверху (прошедшие не показываем). */
+export async function upcomingTickets(db, today = new Date().toISOString().slice(0, 10)) {
+  const { results } = await db.prepare(
+    `SELECT id, type, title, year, status, meta FROM items
+     WHERE type = 'event' AND json_extract(meta, '$.ticket_date') >= ?
+     ORDER BY json_extract(meta, '$.ticket_date'), json_extract(meta, '$.ticket_time') LIMIT 30`,
+  ).bind(today).all();
   return results;
 }
 
@@ -112,6 +151,23 @@ export async function savePending(db, chatId, payload) {
   return row.id;
 }
 
+export function updatePending(db, id, payload) {
+  return db.prepare('UPDATE pending SET payload = ? WHERE id = ?').bind(JSON.stringify(payload), id).run();
+}
+
+export function deletePending(db, id) {
+  return db.prepare('DELETE FROM pending WHERE id = ?').bind(id).run();
+}
+
+/** Последний вопрос «на какую дату билеты» в этом чате за полчаса. */
+export async function findTicketQuestion(db, chatId) {
+  const row = await db.prepare(
+    `SELECT id, payload FROM pending WHERE chat_id = ? AND payload LIKE '{"ticket":%'
+     AND created_at > strftime('%Y-%m-%dT%H:%M:%SZ','now','-30 minutes') ORDER BY id DESC LIMIT 1`,
+  ).bind(chatId).first();
+  return row ? { id: row.id, ...JSON.parse(row.payload) } : null;
+}
+
 export async function loadPending(db, id) {
   const row = await db.prepare('SELECT payload FROM pending WHERE id = ?').bind(id).first();
   return row ? JSON.parse(row.payload) : null;
@@ -119,7 +175,7 @@ export async function loadPending(db, id) {
 
 // ---------- карточка ----------
 
-function parseMeta(raw) {
+export function parseMeta(raw) {
   if (!raw) return {};
   if (typeof raw === 'object') return raw;
   try { return JSON.parse(raw) || {}; } catch { return {}; }
@@ -155,6 +211,7 @@ export function cardText(item, siteUrl, { header } = {}) {
   if (item.original_title) lines.push(`<i>${esc(item.original_title)}</i>`);
   lines.push(`${t.icon} ${t.one} · ${statusLabel(item.type, item.status)}`);
   if (isEvent && eventLine(m)) lines.push(`📅 ${esc(eventLine(m))}`);
+  if (isEvent && m.ticket_date) lines.push(`🎫 Билеты на ${esc(ticketLine(m))}`);
   if (item.type === 'place') {
     const where = [m.address, m.city].filter(Boolean).join(', ');
     if (where) lines.push(`📍 ${esc(where)}`);
@@ -180,6 +237,8 @@ export function cardText(item, siteUrl, { header } = {}) {
   const linkName = { purchase: 'магазин', event: 'билеты', place: 'сайт' }[item.type] || 'источник';
   if (item.url) links.push(`<a href="${esc(item.url)}">${linkName}</a>`);
   if (m.maps_url) links.push(`<a href="${esc(m.maps_url)}">карта</a>`);
+  const cal = isEvent ? calendarUrl(item, m) : null;
+  if (cal) links.push(`<a href="${esc(cal)}">в календарь</a>`);
   if (siteUrl) links.push(`<a href="${esc(siteUrl)}">полка</a>`);
   const by = item.added_by ? `добавил(а) ${esc(item.added_by)}` : '';
   lines.push('', [by, links.join(' · ')].filter(Boolean).join(' · '));
@@ -207,10 +266,7 @@ export function cardKeyboard(item, mode = 'main') {
     const label = statusLabel(item.type, s);
     return button(item.status === s ? `● ${label}` : label, `st:${id}:${s}`);
   });
-  return {
-    inline_keyboard: [
-      statusRow,
-      [button('🏷 Тип', `tm:${id}`), button('🗑 Удалить', `dl:${id}`)],
-    ],
-  };
+  const tools = [button('🏷 Тип', `tm:${id}`), button('🗑 Удалить', `dl:${id}`)];
+  if (item.type === 'event' && item.status !== 'want') tools.splice(1, 0, button('📅 Дата билетов', `tk:${id}`));
+  return { inline_keyboard: [statusRow, tools] };
 }
