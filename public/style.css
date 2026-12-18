@@ -210,11 +210,16 @@ button { font: inherit; color: inherit; }
 }
 .details__meta { color: var(--muted); font-size: 13px; }
 
+.details__buttons { display: flex; flex-wrap: wrap; gap: 8px; }
+.card--past { opacity: .55; }
+.card--past:hover, .card--past:focus-visible { opacity: .85; }
+
 .btn {
   display: inline-block; padding: 8px 14px; border-radius: 10px;
   background: var(--accent); color: var(--accent-ink);
   text-decoration: none; font-weight: 600;
 }
+.btn--ghost { background: var(--surface-2); color: var(--text); }
 
 @media (max-width: 560px) {
   .top__inner { padding: 10px 14px; gap: 10px; }

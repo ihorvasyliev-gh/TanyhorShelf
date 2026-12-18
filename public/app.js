@@ -8,6 +8,8 @@ const TYPES = {
   book:     { label: 'Книги',   one: 'Книга',   icon: '📚' },
   game:     { label: 'Игры',    one: 'Игра',    icon: '🎮' },
   purchase: { label: 'Покупки', one: 'Покупка', icon: '🛍️' },
+  event:    { label: 'События', one: 'Событие', icon: '🎟️' },
+  place:    { label: 'Места',   one: 'Место',   icon: '🍽️' },
   other:    { label: 'Другое',  one: 'Другое',  icon: '✨' },
 };
 
@@ -21,11 +23,16 @@ const STATUSES = {
 const DONE_LABEL = {
   movie: 'Посмотрено', series: 'Посмотрено', anime: 'Посмотрено',
   book: 'Прочитано', game: 'Пройдено', purchase: 'Куплено',
+  event: 'Сходили', place: 'Были',
 };
 const PROGRESS_LABEL = {
   movie: 'Смотрим', series: 'Смотрим', anime: 'Смотрим',
   book: 'Читаю', game: 'Играю', purchase: 'Выбираем',
+  event: 'Есть билеты', place: 'Забронировали',
 };
+
+const MONTHS = ['января', 'февраля', 'марта', 'апреля', 'мая', 'июня', 'июля', 'августа', 'сентября', 'октября', 'ноября', 'декабря'];
+const today = new Date().toISOString().slice(0, 10);
 
 const state = { items: [], type: 'all', status: 'all', who: 'all', q: '' };
 
@@ -83,7 +90,8 @@ function matches(item, { skip } = {}) {
   if (skip !== 'status' && state.status !== 'all' && item.status !== state.status) return false;
   if (skip !== 'who' && state.who !== 'all' && (item.added_by || '') !== state.who) return false;
   if (state.q) {
-    const hay = `${item.title || ''} ${item.original_title || ''} ${item.meta?.author || ''}`.toLowerCase();
+    const m = item.meta || {};
+    const hay = `${item.title || ''} ${item.original_title || ''} ${m.author || ''} ${m.venue || ''} ${m.city || ''} ${m.cuisine || ''}`.toLowerCase();
     if (!hay.includes(state.q.toLowerCase())) return false;
   }
   return true;
@@ -101,6 +109,8 @@ function render() {
   renderSegmented('#who-filter', 'who', [['all', 'Оба'], ...people.map((p) => [p, p])]);
 
   const visible = state.items.filter((i) => matches(i));
+  // События: ближайшие сверху, прошедшие в конце.
+  if (state.type === 'event') visible.sort(byEventDate);
   grid.replaceChildren(...visible.map(renderCard));
 
   if (!state.items.length) {
@@ -166,9 +176,47 @@ function statusLabel(item) {
   return STATUSES.want.label;
 }
 
+function eventDate(item) {
+  const m = item.meta || {};
+  return m.end_date || m.date || '';
+}
+
+function isPast(item) {
+  return item.type === 'event' && eventDate(item) !== '' && eventDate(item) < today;
+}
+
+function byEventDate(a, b) {
+  const pa = isPast(a);
+  const pb = isPast(b);
+  if (pa !== pb) return pa ? 1 : -1;
+  const da = (a.meta || {}).date || '9999';
+  const db = (b.meta || {}).date || '9999';
+  return pa ? db.localeCompare(da) : da.localeCompare(db);
+}
+
+function shortDate(iso) {
+  const m = /^(\d{4})-(\d{2})-(\d{2})$/.exec(iso || '');
+  if (!m) return '';
+  const sameYear = m[1] === today.slice(0, 4);
+  return `${Number(m[3])} ${MONTHS[Number(m[2]) - 1]}${sameYear ? '' : ` ${m[1]}`}`;
+}
+
 function subtitle(item) {
   const m = item.meta || {};
   const parts = [];
+  if (item.type === 'event') {
+    const when = [shortDate(m.date), m.end_date && m.end_date !== m.date ? `– ${shortDate(m.end_date)}` : ''].filter(Boolean).join(' ');
+    if (when) parts.push(m.time ? `${when}, ${m.time}` : when);
+    if (m.venue || m.city) parts.push([m.venue, m.city].filter(Boolean).join(', '));
+    if (item.price) parts.push(item.price);
+    return parts.join(' · ');
+  }
+  if (item.type === 'place') {
+    if (m.cuisine) parts.push(m.cuisine);
+    if (m.city) parts.push(m.city);
+    if (item.price) parts.push(item.price);
+    return parts.join(' · ');
+  }
   if (item.year) parts.push(String(item.year));
   if (m.author) parts.push(m.author);
   if (m.seasons) parts.push(`${m.seasons} ${plural(m.seasons, ['сезон', 'сезона', 'сезонов'])}`);
@@ -182,6 +230,7 @@ function renderCard(item) {
   const node = cardTpl.content.firstElementChild.cloneNode(true);
   const type = TYPES[item.type] || TYPES.other;
   node.dataset.status = item.status;
+  if (isPast(item)) node.classList.add('card--past');
 
   fillPoster(node.querySelector('.card__poster'), item, type);
   node.querySelector('.badge--type').textContent = `${type.icon} ${type.one}`;
@@ -248,6 +297,9 @@ function openDetails(item) {
   const sub = subtitle(item);
   if (sub) info.append(el('p', 'details__sub', sub));
   if (Array.isArray(m.genres) && m.genres.length) info.append(el('p', 'details__genres', m.genres.join(', ')));
+  if (item.type === 'place' && m.address) info.append(el('p', 'details__genres', `📍 ${[m.address, m.city].filter(Boolean).join(', ')}`));
+  if (item.type === 'place' && m.place_rating) info.append(el('p', 'details__genres', `★ ${m.place_rating}`));
+  if (isPast(item)) info.append(el('p', 'details__genres', 'Уже прошло'));
   if (item.rating) info.append(el('p', 'details__rating', `Оценка: ${item.rating}/10`));
   head.append(info);
   frag.append(head);
@@ -261,14 +313,20 @@ function openDetails(item) {
   const foot = el('div', 'details__foot');
   const who = [item.added_by && `Добавил(а) ${item.added_by}`, formatDate(item.created_at)].filter(Boolean).join(' · ');
   foot.append(el('span', 'details__meta', who));
-  const link = safeUrl(item.url);
-  if (link) {
-    const a = el('a', 'btn', item.type === 'purchase' ? 'Открыть в магазине' : 'Открыть ссылку');
-    a.href = link;
+  const buttons = el('div', 'details__buttons');
+  const addLink = (href, text, cls = 'btn') => {
+    const url = safeUrl(href);
+    if (!url) return;
+    const a = el('a', cls, text);
+    a.href = url;
     a.target = '_blank';
     a.rel = 'noopener noreferrer';
-    foot.append(a);
-  }
+    buttons.append(a);
+  };
+  const LINK_TEXT = { purchase: 'Открыть в магазине', event: 'Билеты', place: 'Сайт' };
+  if (m.maps_url) addLink(m.maps_url, 'На карте', item.url ? 'btn btn--ghost' : 'btn');
+  addLink(item.url, LINK_TEXT[item.type] || 'Открыть ссылку');
+  if (buttons.childElementCount) foot.append(buttons);
   frag.append(foot);
 
   detailsBody.replaceChildren(frag);
