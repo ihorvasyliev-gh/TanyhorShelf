@@ -8,13 +8,35 @@ export const TYPES = {
   book:     { one: 'Книга',   icon: '📚' },
   game:     { one: 'Игра',    icon: '🎮' },
   purchase: { one: 'Покупка', icon: '🛍️' },
+  event:    { one: 'Событие', icon: '🎟️' },
+  place:    { one: 'Место',   icon: '🍽️' },
   other:    { one: 'Другое',  icon: '✨' },
 };
 
 export const STATUSES = ['want', 'in_progress', 'done'];
 
-const DONE = { movie: 'Посмотрено', series: 'Посмотрено', anime: 'Посмотрено', book: 'Прочитано', game: 'Пройдено', purchase: 'Куплено' };
-const PROGRESS = { movie: 'Смотрим', series: 'Смотрим', anime: 'Смотрим', book: 'Читаю', game: 'Играю', purchase: 'Выбираем' };
+const DONE = { movie: 'Посмотрено', series: 'Посмотрено', anime: 'Посмотрено', book: 'Прочитано', game: 'Пройдено', purchase: 'Куплено', event: 'Сходили', place: 'Были' };
+const PROGRESS = { movie: 'Смотрим', series: 'Смотрим', anime: 'Смотрим', book: 'Читаю', game: 'Играю', purchase: 'Выбираем', event: 'Есть билеты', place: 'Забронировали' };
+
+const MONTHS = ['января', 'февраля', 'марта', 'апреля', 'мая', 'июня', 'июля', 'августа', 'сентября', 'октября', 'ноября', 'декабря'];
+
+/** '2027-03-14' → '14 марта 2027' (год можно опустить). */
+export function formatDate(iso, withYear = true) {
+  const m = /^(\d{4})-(\d{2})-(\d{2})$/.exec(iso || '');
+  if (!m) return '';
+  return `${Number(m[3])} ${MONTHS[Number(m[2]) - 1]}${withYear ? ` ${m[1]}` : ''}`;
+}
+
+/** Строка «когда и где» для события. */
+export function eventLine(meta, { withYear = true } = {}) {
+  const when = [
+    meta.date ? formatDate(meta.date, withYear) : '',
+    meta.end_date && meta.end_date !== meta.date ? `– ${formatDate(meta.end_date, withYear)}` : '',
+  ].filter(Boolean).join(' ');
+  const time = meta.time ? `, ${meta.time}` : '';
+  const where = [meta.venue, meta.city].filter(Boolean).join(', ');
+  return [when ? `${when}${time}` : '', where].filter(Boolean).join(' · ');
+}
 
 export function statusLabel(type, status) {
   if (status === 'done') return DONE[type] || 'Готово';
@@ -74,7 +96,7 @@ export async function listItems(db, { type = null, status = null, limit = 15 } =
   const args = [];
   if (type) { where.push('type = ?'); args.push(type); }
   if (status) { where.push('status = ?'); args.push(status); }
-  const sql = `SELECT id, type, title, year, status FROM items ${where.length ? `WHERE ${where.join(' AND ')}` : ''} ORDER BY created_at DESC, id DESC LIMIT ?`;
+  const sql = `SELECT id, type, title, year, status, meta FROM items ${where.length ? `WHERE ${where.join(' AND ')}` : ''} ORDER BY created_at DESC, id DESC LIMIT ?`;
   const { results } = await db.prepare(sql).bind(...args, limit).all();
   return results;
 }
@@ -114,6 +136,10 @@ function plural(n, [one, few, many]) {
 
 export function shortLine(item) {
   const t = TYPES[item.type] || TYPES.other;
+  if (item.type === 'event') {
+    const m = parseMeta(item.meta);
+    return `${t.icon} ${item.title}${m.date ? ` (${formatDate(m.date)})` : ''}`;
+  }
   const year = item.year ? ` (${item.year})` : '';
   return `${t.icon} ${item.title}${year}`;
 }
@@ -124,9 +150,15 @@ export function cardText(item, siteUrl, { header } = {}) {
   const m = parseMeta(item.meta);
   const lines = [];
   if (header) lines.push(header, '');
-  lines.push(`<b>${esc(item.title)}</b>${item.year ? ` (${item.year})` : ''}`);
+  const isEvent = item.type === 'event';
+  lines.push(`<b>${esc(item.title)}</b>${item.year && !isEvent ? ` (${item.year})` : ''}`);
   if (item.original_title) lines.push(`<i>${esc(item.original_title)}</i>`);
   lines.push(`${t.icon} ${t.one} · ${statusLabel(item.type, item.status)}`);
+  if (isEvent && eventLine(m)) lines.push(`📅 ${esc(eventLine(m))}`);
+  if (item.type === 'place') {
+    const where = [m.address, m.city].filter(Boolean).join(', ');
+    if (where) lines.push(`📍 ${esc(where)}`);
+  }
 
   const details = [];
   if (m.author) details.push(esc(m.author));
@@ -136,6 +168,8 @@ export function cardText(item, siteUrl, { header } = {}) {
   if (m.pages) details.push(`${m.pages} стр.`);
   if (item.price) details.push(esc(item.price));
   if (m.tmdb_rating) details.push(`TMDB ${m.tmdb_rating}`);
+  if (m.cuisine) details.push(esc(m.cuisine));
+  if (m.place_rating) details.push(`★ ${esc(m.place_rating)}`);
   if (details.length) lines.push(details.join(' · '));
   if (Array.isArray(m.genres) && m.genres.length) lines.push(esc(m.genres.join(', ')));
 
@@ -143,7 +177,9 @@ export function cardText(item, siteUrl, { header } = {}) {
   if (item.note) lines.push('', `📝 ${esc(item.note)}`);
 
   const links = [];
-  if (item.url) links.push(`<a href="${esc(item.url)}">${item.type === 'purchase' ? 'магазин' : 'источник'}</a>`);
+  const linkName = { purchase: 'магазин', event: 'билеты', place: 'сайт' }[item.type] || 'источник';
+  if (item.url) links.push(`<a href="${esc(item.url)}">${linkName}</a>`);
+  if (m.maps_url) links.push(`<a href="${esc(m.maps_url)}">карта</a>`);
   if (siteUrl) links.push(`<a href="${esc(siteUrl)}">полка</a>`);
   const by = item.added_by ? `добавил(а) ${esc(item.added_by)}` : '';
   lines.push('', [by, links.join(' · ')].filter(Boolean).join(' · '));

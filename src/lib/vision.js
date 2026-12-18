@@ -3,13 +3,21 @@
 import Anthropic from '@anthropic-ai/sdk';
 import { tgApiBase } from './telegram.js';
 
-const DEFAULT_CLAUDE_MODEL = 'claude-opus-5-5';
+// Какая модель что делает: сложное (узнать кадр) — Opus, поиск в интернете — Sonnet,
+// быстрые догадки по тексту — Haiku. Каждую можно заменить переменной в настройках Cloudflare.
+export function claudeModels(env) {
+  return {
+    vision: env.CLAUDE_MODEL_VISION || 'claude-opus-5-5',
+    search: env.CLAUDE_MODEL_SEARCH || 'claude-sonnet-5-5',
+    fast: env.CLAUDE_MODEL_FAST || 'claude-haiku-5-5',
+  };
+}
 const CLAUDE_MEDIA = new Set(['image/jpeg', 'image/png', 'image/gif', 'image/webp']);
 // Схема ответа: модель обязана вернуть ровно такой JSON.
 const SCHEMA = {
   type: 'object',
   properties: {
-    type: { type: 'string', enum: ['movie', 'series', 'anime', 'book', 'game', 'purchase', 'unknown'] },
+    type: { type: 'string', enum: ['movie', 'series', 'anime', 'book', 'game', 'purchase', 'event', 'place', 'unknown'] },
     title: { type: 'string' },
     alt_titles: { type: 'array', items: { type: 'string' } },
     year: { type: 'integer', description: 'Release year, 0 if unknown' },
@@ -26,16 +34,18 @@ const DEFAULT_MODELS = [
   '@cf/mistralai/mistral-small-3.1-24b-instruct',
 ];
 
-const TYPES = new Set(['movie', 'series', 'anime', 'book', 'game', 'purchase', 'unknown']);
+const TYPES = new Set(['movie', 'series', 'anime', 'book', 'game', 'purchase', 'event', 'place', 'unknown']);
 
 const FORMAT = `Reply with ONLY a JSON object, no prose:
-{"type":"movie|series|anime|book|game|purchase|unknown",
+{"type":"movie|series|anime|book|game|purchase|event|place|unknown",
  "title":"most likely exact title (original or English)",
  "alt_titles":["other likely titles or translations, up to 3"],
  "year":null or number,
  "author":null or "book author",
  "confidence":number from 0 to 1,
  "visible_text":"short summary of the text visible in the image"}
+Use type "event" for a live event: a concert, gig, theatre play, musical, stand-up, exhibition or festival; then "title" is the performer or show name and "visible_text" keeps any city, venue or dates.
+Use type "place" for a restaurant, cafe, bar, bakery or other place to eat or drink; then "title" is its name and "visible_text" keeps any city or address.
 If you can't identify a specific title, use type "unknown" and put your best guess (or "") in title.`;
 
 const PROMPT = `You help two people keep a shared list of things to watch, read, play or buy.
@@ -124,8 +134,7 @@ function claudeText(msg) {
 }
 
 /** parts — картинка (или ничего) перед текстом задания. */
-async function recognizeWithClaude(env, parts, prompt) {
-  const model = env.CLAUDE_MODEL || DEFAULT_CLAUDE_MODEL;
+async function recognizeWithClaude(env, parts, prompt, model) {
   const client = claudeClient(env);
 
   // 1) Обычный ответ строго по схеме.
@@ -146,27 +155,23 @@ async function recognizeWithClaude(env, parts, prompt) {
 
   // 2) Не уверен — перепроверяем с веб-поиском. Ошибка здесь не страшна: остаётся ответ из шага 1.
   try {
-    const checked = await verifyWithWebSearch(env, client, model, parts, prompt, first);
-    if (checked) return { ...checked, model: `${msg.model || model}+web` };
+    const searchModel = claudeModels(env).search;
+    const checked = await verifyWithWebSearch(env, client, searchModel, parts, prompt, first);
+    if (checked) return { ...checked, model: `${msg.model || model}+${searchModel}+web` };
   } catch (err) {
     console.log(`vision web search failed: ${err && err.status || ''} ${err && err.message || err}`);
   }
   return result;
 }
 
-async function verifyWithWebSearch(env, client, model, parts, prompt, first) {
-  const text = `${prompt}
-
-A first guess was: ${JSON.stringify(first)}
-You are not sure yet. Use web search to verify or correct it: search for the visible text, quotes, subtitles, actor or character names, or a short description of the plot or scene.
-After searching, reply with ONLY the JSON object in the format above, nothing else.`;
-  const messages = [{ role: 'user', content: [...parts, { type: 'text', text }] }];
+/** Запрос с веб-поиском. Поиск идёт на стороне API; если он не уложился в один ответ (pause_turn), продолжаем. */
+async function runWithWebSearch(env, client, model, content, maxUses = 3) {
+  const messages = [{ role: 'user', content }];
   let container;
   let msg;
-  // Поиск идёт на стороне API; если он не уложился в один ответ (pause_turn), продолжаем.
   for (let i = 0; i < 3; i++) {
     const params = claudeParams(env, model, [], {
-      tools: [{ type: 'web_search_20260318', name: 'web_search', max_uses: 3 }],
+      tools: [{ type: 'web_search_20260318', name: 'web_search', max_uses: maxUses }],
     });
     params.messages = messages;
     if (container) params.container = container;
@@ -176,7 +181,120 @@ After searching, reply with ONLY the JSON object in the format above, nothing el
     messages.push({ role: 'assistant', content: msg.content });
   }
   if (msg.stop_reason === 'refusal' || msg.stop_reason === 'pause_turn') return null;
-  return normalize(parseVisionJson(claudeText(msg)));
+  return msg;
+}
+
+async function verifyWithWebSearch(env, client, model, parts, prompt, first) {
+  const text = `${prompt}
+
+A first guess was: ${JSON.stringify(first)}
+You are not sure yet. Use web search to verify or correct it: search for the visible text, quotes, subtitles, actor or character names, or a short description of the plot or scene.
+After searching, reply with ONLY the JSON object in the format above, nothing else.`;
+  const msg = await runWithWebSearch(env, client, model, [...parts, { type: 'text', text }]);
+  return msg ? normalize(parseVisionJson(claudeText(msg))) : null;
+}
+
+const EVENT_KINDS = new Set(['concert', 'theatre', 'comedy', 'exhibition', 'festival', 'sport', 'other']);
+
+function eventsPrompt(query, today) {
+  return `Today is ${today}. Two friends keep a shared list of things to do. One of them wrote (often in Russian):
+"${query}"
+They want to go to a live event: a concert, theatre play, musical, stand-up, exhibition, festival or similar.
+Use web search to find the specific upcoming events that match (official venue or ticket pages are best). Only future dates, at most 6, soonest first.
+If the city is not given, list the nearest upcoming dates anywhere. If nothing upcoming is found, return an empty list.
+Reply with ONLY a JSON object, no prose:
+{"events":[{"title":"performer or show name","kind":"concert|theatre|comedy|exhibition|festival|sport|other",
+ "date":"YYYY-MM-DD","end_date":"YYYY-MM-DD or empty","time":"HH:MM or empty","venue":"venue name","city":"city",
+ "url":"official ticket or event page URL","price":"price range as written, or empty",
+ "description":"one or two sentences in Russian about the event"}]}`;
+}
+
+function normalizeEvents(raw) {
+  const list = Array.isArray(raw?.events) ? raw.events : [];
+  const clean = (v, n = 150) => String(v || '').replace(/\s+/g, ' ').trim().slice(0, n);
+  const isDate = (d) => /^\d{4}-\d{2}-\d{2}$/.test(d);
+  return list.map((e) => {
+    const url = clean(e.url, 500);
+    return {
+      title: clean(e.title),
+      kind: EVENT_KINDS.has(e.kind) ? e.kind : 'other',
+      date: isDate(clean(e.date)) ? clean(e.date) : null,
+      end_date: isDate(clean(e.end_date)) ? clean(e.end_date) : null,
+      time: /^\d{1,2}:\d{2}$/.test(clean(e.time)) ? clean(e.time) : null,
+      venue: clean(e.venue) || null,
+      city: clean(e.city, 80) || null,
+      url: /^https?:\/\//i.test(url) ? url : null,
+      price: clean(e.price, 60) || null,
+      description: clean(e.description, 600) || null,
+    };
+  }).filter((e) => e.title).slice(0, 6);
+}
+
+const PLACE_KINDS = new Set(['restaurant', 'cafe', 'bar', 'bakery', 'other']);
+
+function placesPrompt(query) {
+  return `Two friends keep a shared list of places they want to visit. One of them wrote (often in Russian):
+"${query}"
+They are looking for a place to eat or drink: a restaurant, cafe, bar, bakery or similar.
+If a specific place is named, find it. If it is a request like "good ramen in Dublin", find the best matching well-reviewed places, at most 5.
+Use web search. Reply with ONLY a JSON object, no prose:
+{"places":[{"name":"place name","kind":"restaurant|cafe|bar|bakery|other","cuisine":"cuisine or speciality, in Russian",
+ "address":"street address","city":"city","price":"price level like €€ or empty","rating":"rating as written, like 4.6 Google, or empty",
+ "website":"official website URL or empty","description":"one or two sentences in Russian about why it is good"}]}`;
+}
+
+function normalizePlaces(raw) {
+  const list = Array.isArray(raw?.places) ? raw.places : [];
+  const clean = (v, n = 150) => String(v || '').replace(/\s+/g, ' ').trim().slice(0, n);
+  return list.map((p) => {
+    const website = clean(p.website, 500);
+    const name = clean(p.name);
+    const address = clean(p.address, 200) || null;
+    const city = clean(p.city, 80) || null;
+    const where = [name, address, city].filter(Boolean).join(', ');
+    return {
+      title: name,
+      kind: PLACE_KINDS.has(p.kind) ? p.kind : 'other',
+      cuisine: clean(p.cuisine, 80) || null,
+      address,
+      city,
+      price: clean(p.price, 20) || null,
+      rating: clean(p.rating, 40) || null,
+      url: /^https?:\/\//i.test(website) ? website : null,
+      maps_url: `https://www.google.com/maps/search/?api=1&query=${encodeURIComponent(where)}`,
+      description: clean(p.description, 600) || null,
+    };
+  }).filter((p) => p.title).slice(0, 5);
+}
+
+async function searchLive(env, prompt, label) {
+  if (!env.ANTHROPIC_API_KEY) return { error: 'no-ai' };
+  const model = claudeModels(env).search;
+  try {
+    const msg = await runWithWebSearch(env, claudeClient(env), model, [{ type: 'text', text: prompt }], 5);
+    if (!msg) return { error: 'failed' };
+    const raw = parseVisionJson(claudeText(msg));
+    if (!raw) {
+      console.log(`${label}: unparsable response ${claudeText(msg).slice(0, 300)}`);
+      return { error: 'failed' };
+    }
+    return { raw };
+  } catch (err) {
+    console.log(`${label} search failed: ${err && err.status || ''} ${err && err.message || err}`);
+    return { error: 'failed' };
+  }
+}
+
+/** «концерт Hozier в Дублине» → ближайшие события с датами. Нужен ANTHROPIC_API_KEY. */
+export async function searchEvents(env, query, today = new Date().toISOString().slice(0, 10)) {
+  const res = await searchLive(env, eventsPrompt(String(query).slice(0, 500), today), 'events');
+  return res.error ? res : { results: normalizeEvents(res.raw) };
+}
+
+/** «рамен в Дублине» или название ресторана → места с адресом. Нужен ANTHROPIC_API_KEY. */
+export async function searchPlaces(env, query) {
+  const res = await searchLive(env, placesPrompt(String(query).slice(0, 500)), 'places');
+  return res.error ? res : { results: normalizePlaces(res.raw) };
 }
 
 /** Картинка (байты) → что на ней. hint — подпись или текст страницы, если есть. */
@@ -188,7 +306,7 @@ export async function recognizeImage(env, bytes, mime = 'image/jpeg', hint = '')
   if (env.ANTHROPIC_API_KEY && CLAUDE_MEDIA.has(mime) && base64.length < 5_000_000) {
     try {
       const image = { type: 'image', source: { type: 'base64', media_type: mime, data: base64 } };
-      const result = await recognizeWithClaude(env, [image], prompt);
+      const result = await recognizeWithClaude(env, [image], prompt, claudeModels(env).vision);
       if (result) return result;
     } catch (err) {
       console.log(`vision claude failed: ${err && err.status || ''} ${err && err.message || err}`);
@@ -227,7 +345,7 @@ export async function recognizeText(env, text) {
   if (!env.ANTHROPIC_API_KEY) return { error: 'no-ai' };
   const prompt = `${TEXT_PROMPT}\n\nThe user's message:\n${String(text).slice(0, 1000)}`;
   try {
-    return (await recognizeWithClaude(env, [], prompt)) || { error: 'failed' };
+    return (await recognizeWithClaude(env, [], prompt, claudeModels(env).fast)) || { error: 'failed' };
   } catch (err) {
     console.log(`text recognition failed: ${err && err.status || ''} ${err && err.message || err}`);
     return { error: 'failed' };

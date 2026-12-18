@@ -1,10 +1,10 @@
 // Логика бота: сообщения и нажатия кнопок.
 import { tg, allowedUsers, esc, button, trimTo } from './telegram.js';
 import { searchTmdb, tmdbDetails, searchBooks, bookDetails, itemFromLink, fetchPage } from './sources.js';
-import { recognizeImage, recognizeText, downloadTelegramFile, downloadImage } from './vision.js';
+import { recognizeImage, recognizeText, searchEvents, searchPlaces, downloadTelegramFile, downloadImage } from './vision.js';
 import {
   TYPES, STATUSES, statusLabel, insertItem, getItem, updateItem, deleteItem, listItems,
-  savePending, loadPending, cardText, cardKeyboard, shortLine,
+  savePending, loadPending, cardText, cardKeyboard, shortLine, formatDate, eventLine,
 } from './items.js';
 
 const URL_RE = /https?:\/\/[^\s<>"]+/i;
@@ -24,9 +24,16 @@ const PREFIXES = [
 const DESCRIPTION_RE = /(^|[\s,])(где|когда|в котором|в которой|в которых|про то|о том|который|которая|которое|которые|where|about a)(?=[\s,]|$)/i;
 const looksLikeDescription = (text) => DESCRIPTION_RE.test(text) || text.split(/\s+/).filter(Boolean).length >= 7;
 
+// Концерты, театр и т.п. и места поесть ищутся в интернете (даты, адреса), а не в TMDB.
+const LEAD = String.raw`^(?:(?:хочу|хотим|сходить|сходим|пойти|пойдём|пойдем|где|куда)\s+(?:бы\s+)?(?:(?:на|в|во)\s+)?)?`;
+const END = String.raw`(?=[\s:,.!?—-]|$)`; // \b не работает с кириллицей
+const EVENT_RE = new RegExp(`${LEAD}(концерт|театр|спектакл|мюзикл|стендап|stand-?up|выставк|фестивал|опер[аеуы]${END}|балет|событи|ивент|concert|gig${END})`, 'i');
+const PLACE_RE = new RegExp(`${LEAD}(ресторан|кафе${END}|бар(?:ы|е)?${END}|паб${END}|кофейн|пекарн|поесть|покушать|пожрать|пообедать|поужинать|позавтракать|бранч|restaurant|cafe${END})`, 'i');
+
 const LIST_TYPES = {
   фильмы: 'movie', фильм: 'movie', сериалы: 'series', сериал: 'series', аниме: 'anime',
   книги: 'book', книга: 'book', игры: 'game', игра: 'game', покупки: 'purchase', покупка: 'purchase',
+  события: 'event', событие: 'event', концерты: 'event', места: 'place', рестораны: 'place',
   другое: 'other',
 };
 
@@ -36,6 +43,9 @@ const HELP = [
   '<b>Как добавить</b>',
   '• Напишите название: <i>Северные воды</i>. Я найду варианты, выберите нужный.',
   '• Можно подсказать тип: <i>книга Мастер и Маргарита</i>, <i>сериал Тьма</i>, <i>игра Hades 2</i>, <i>купить кофемолку</i>.',
+  '• Можно описать словами: <i>фильм, в котором подменили маму</i>.',
+  '• Концерты, театр, выставки: <i>концерт Hozier в Дублине</i>. Найду ближайшие даты и площадку.',
+  '• Куда поесть: <i>рамен в Дублине</i> или <i>ресторан Chapter One</i>. Найду адрес и ссылку на карту.',
   '• Пришлите скриншот (кадр из рилса, постер, обложку, товар): я попробую узнать, что на нём.',
   '• Пришлите ссылку: на товар, рилс, IMDb, TMDB или что угодно.',
   '',
@@ -129,6 +139,9 @@ async function addFromLink(ctx, chatId, user, url, note) {
 }
 
 async function searchAndOffer(ctx, chatId, user, rawText) {
+  const live = EVENT_RE.test(rawText) ? 'event' : PLACE_RE.test(rawText) ? 'place' : null;
+  if (live) return liveSearchAndOffer(ctx, chatId, live, trimTo(rawText, 300));
+
   let query = rawText;
   let forced = null;
   for (const [re, type] of PREFIXES) {
@@ -177,7 +190,93 @@ async function guessFromText(ctx, chatId, rawText, forced) {
     return null;
   }
   if (seen.type === 'unknown' && forced) seen.type = forced;
+  if (seen.type === 'event' || seen.type === 'place') {
+    return liveSearchAndOffer(ctx, chatId, seen.type, rawText, { statusId });
+  }
   return offerGuess(ctx, chatId, seen, { statusId });
+}
+
+/** События и места: ищем в интернете через Claude и предлагаем варианты. */
+async function liveSearchAndOffer(ctx, chatId, kind, query, { statusId = null, url = null } = {}) {
+  const short = esc(trimTo(query, 80));
+  if (!ctx.env.ANTHROPIC_API_KEY) {
+    if (statusId) await tg(ctx.env, 'deleteMessage', { chat_id: chatId, message_id: statusId });
+    return offerCandidates(ctx, chatId, {
+      query: trimTo(query, 200), forced: kind, candidates: [], url,
+      intro: 'Искать даты и места я умею только через Claude, а он не подключён. Добавить как есть?',
+    });
+  }
+  const wait = kind === 'event' ? '🔎 Ищу ближайшие даты…' : '🔎 Ищу место…';
+  if (statusId) {
+    await tg(ctx.env, 'editMessageText', { chat_id: chatId, message_id: statusId, text: wait });
+  } else {
+    const status = await say(ctx, chatId, wait);
+    statusId = status?.result?.message_id || null;
+  }
+  const res = kind === 'event' ? await searchEvents(ctx.env, query) : await searchPlaces(ctx.env, query);
+  const found = res.results || [];
+  const candidates = found.map((r) => ({ kind: 'live', type: kind, title: r.title, label: liveLabel(kind, r), data: r }));
+
+  let intro;
+  if (res.error) intro = `Не получилось поискать, попробуйте ещё раз. Добавить «${short}» как есть?`;
+  else if (!candidates.length) intro = `Ничего не нашёл по «${short}». Добавить как есть?`;
+  else {
+    const lines = found.map((r, i) => `${i + 1}. ${liveDetails(kind, r)}`);
+    intro = `${kind === 'event' ? 'Нашёл такие даты' : 'Нашёл такие места'}:\n\n${lines.join('\n')}\n\nЧто добавить?`;
+  }
+  return offerCandidates(ctx, chatId, {
+    query: trimTo(query, 200), forced: kind, candidates, intro, url, editMessageId: statusId,
+  });
+}
+
+function liveLabel(kind, r) {
+  if (kind === 'event') {
+    const when = [r.date ? formatDate(r.date, false) : '', r.city].filter(Boolean).join(', ');
+    return `🎟️ ${r.title}${when ? ` · ${when}` : ''}`;
+  }
+  return `🍽️ ${r.title}${r.city ? `, ${r.city}` : ''}`;
+}
+
+function liveDetails(kind, r) {
+  if (kind === 'event') {
+    const parts = [eventLine(r), r.price].filter(Boolean).map(esc).join(' · ');
+    return `<b>${esc(r.title)}</b>${parts ? ` — ${parts}` : ''}`;
+  }
+  const parts = [r.cuisine, [r.address, r.city].filter(Boolean).join(', '), r.price, r.rating && `★ ${r.rating}`]
+    .filter(Boolean).map(esc).join(' · ');
+  return `<b>${esc(r.title)}</b>${parts ? ` — ${parts}` : ''}`;
+}
+
+/** Выбранное событие или место → запись для полки. Картинку берём со страницы события или сайта места. */
+async function liveItem(c) {
+  const r = c.data || {};
+  const page = r.url ? await fetchPage(r.url) : null;
+  const compact = (o) => Object.fromEntries(Object.entries(o).filter(([, v]) => v != null && v !== ''));
+  if (c.type === 'event') {
+    return {
+      type: 'event',
+      title: r.title,
+      year: r.date ? Number(r.date.slice(0, 4)) : null,
+      description: r.description || page?.description || null,
+      poster_url: page?.image || null,
+      url: r.url || null,
+      price: r.price || null,
+      meta: compact({ kind: r.kind, date: r.date, end_date: r.end_date, time: r.time, venue: r.venue, city: r.city }),
+      source: `event:${[r.title, r.date, r.venue].filter(Boolean).join('|').toLowerCase()}`,
+    };
+  }
+  return {
+    type: 'place',
+    title: r.title,
+    description: r.description || page?.description || null,
+    poster_url: page?.image || null,
+    url: r.url || null,
+    price: r.price || null,
+    meta: compact({
+      kind: r.kind, cuisine: r.cuisine, address: r.address, city: r.city, place_rating: r.rating, maps_url: r.maps_url,
+    }),
+    source: `place:${[r.title, r.city].filter(Boolean).join('|').toLowerCase()}`,
+  };
 }
 
 async function findCandidates(ctx, query, forced) {
@@ -202,7 +301,8 @@ async function offerCandidates(ctx, chatId, { query, forced, candidates, intro, 
   const rows = candidates.map((c, i) => {
     const icon = (TYPES[c.type] || TYPES.other).icon;
     const extra = [c.year, c.author].filter(Boolean).join(', ');
-    return [button(trimTo(`${icon} ${c.title}${extra ? ` (${extra})` : ''}`, 60), `pk:${pid}:${i}`)];
+    const text = c.label || `${icon} ${c.title}${extra ? ` (${extra})` : ''}`;
+    return [button(trimTo(text, 60), `pk:${pid}:${i}`)];
   });
   const rawType = TYPES[forced] || TYPES.other;
   rows.push([button(`✍️ Добавить как есть (${rawType.one.toLowerCase()})`, `pk:${pid}:raw`)]);
@@ -273,6 +373,9 @@ async function recognizeAndOffer(ctx, chatId, user, { file, hint, statusId, url 
 /** Догадка модели → поиск в TMDB/Google Books → кнопки с вариантами. */
 async function offerGuess(ctx, chatId, seen, { statusId = null, url = null }) {
   const forced = seen.type === 'unknown' ? null : seen.type;
+  if (forced === 'event' || forced === 'place') {
+    return liveSearchAndOffer(ctx, chatId, forced, [seen.title, seen.visible_text].filter(Boolean).join('. '), { statusId, url });
+  }
   const queries = [seen.title, ...seen.alt_titles].filter(Boolean);
   let candidates = [];
   const keys = new Set();
@@ -455,6 +558,7 @@ async function pick(ctx, { chatId, pid, choice, message, user }) {
     await tg(ctx.env, 'sendChatAction', { chat_id: chatId, action: 'typing' });
     if (c.kind === 'tmdb') data = await tmdbDetails(ctx.env, c.media, c.id);
     else if (c.kind === 'book') data = await bookDetails(ctx.env, c.id);
+    else if (c.kind === 'live') data = await liveItem(c);
     if (data && pending.forced === 'anime') data.type = 'anime';
     if (!data) data = { type: c.type, title: c.title, year: c.year, meta: c.author ? { author: c.author } : {} };
   }
