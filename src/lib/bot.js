@@ -302,6 +302,33 @@ async function webSearchFromPending(ctx, chatId, pending, message) {
   return offerGuess(ctx, chatId, seen, { statusId: msgId, url: pending.url, fromWeb: true });
 }
 
+/** Одна догадка модели → совпадения в базах; ближайшие по году сверху. */
+async function findForGuess(ctx, g) {
+  const type = g.type === 'unknown' ? null : g.type;
+  const media = type === 'movie' ? 'movie' : ['series', 'anime'].includes(type) ? 'tv' : null;
+  const closeness = (c) => (!g.year || !c.year ? 2 : Math.min(Math.abs(c.year - g.year), 2));
+  const titles = [g.title, g.original_title].filter(Boolean);
+
+  let list = [];
+  const add = (items) => {
+    for (const c of items) if (!list.some((x) => x.kind === c.kind && x.media === c.media && x.id === c.id)) list.push(c);
+  };
+  for (const q of titles) {
+    if (media) add(await searchTmdb(ctx.env, q, media, 20));
+    else add(await findCandidates(ctx, type === 'book' && g.author ? `${q} ${g.author}` : q, type));
+    if (list.some((c) => closeness(c) <= 1)) break;
+  }
+  // Год не совпал ни с чем: в TMDB бывает много одноимённых, ищем прицельно по году.
+  if (media && g.year && !list.some((c) => closeness(c) <= 1)) {
+    for (const q of titles) add(await searchTmdb(ctx.env, q, media, 5, g.year));
+  }
+  if (type === 'anime') list = list.map((c) => ({ ...c, type: 'anime' }));
+  return list
+    .map((c, i) => ({ c, i }))
+    .sort((a, b) => closeness(a.c) - closeness(b.c) || a.i - b.i)
+    .map(({ c }) => c);
+}
+
 async function findCandidates(ctx, query, forced) {
   let candidates = [];
   if (forced === 'movie') candidates = await searchTmdb(ctx.env, query, 'movie', 6);
@@ -415,23 +442,13 @@ async function offerGuess(ctx, chatId, seen, { statusId = null, url = null, web 
     .filter((g) => g.title && g.type !== 'event' && g.type !== 'place');
 
   // Каждую догадку ищем отдельно и берём лучшие совпадения, чтобы в кнопках были разные варианты.
-  const found = await Promise.all(guesses.map(async (g) => {
-    const type = g.type === 'unknown' ? null : g.type;
-    for (const q of [g.title, g.original_title].filter(Boolean)) {
-      const list = await findCandidates(ctx, type === 'book' && g.author ? `${q} ${g.author}` : q, type);
-      if (list.length) {
-        if (g.year) list.sort((x, y) => Number(y.year === g.year) - Number(x.year === g.year));
-        return list;
-      }
-    }
-    return [];
-  }));
+  const found = await Promise.all(guesses.map((g) => findForGuess(ctx, g)));
   const candidates = [];
   const keys = new Set();
   found.forEach((list, i) => {
     let taken = 0;
     for (const c of list) {
-      if (taken >= (i === 0 ? 2 : 1) || candidates.length >= 6) break;
+      if (taken >= (i === 0 ? 3 : 1) || candidates.length >= 6) break;
       const key = `${c.kind}:${c.media || ''}:${c.id}`;
       if (keys.has(key)) continue;
       keys.add(key);
