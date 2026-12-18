@@ -29,6 +29,18 @@ export async function onRequestGet({ request, env }) {
     allowed_updates: ['message', 'callback_query'],
     drop_pending_updates: true,
   });
+  // Описание бота со ссылкой на сайт: короткое видно в профиле, длинное — в пустом чате до /start.
+  const site = env.SITE_URL || origin;
+  await tg(env, 'setMyShortDescription', {
+    short_description: `Полка: что посмотреть, почитать и купить. Сайт: ${site}`.slice(0, 120),
+  });
+  await tg(env, 'setMyDescription', {
+    description: [
+      'Общая полка того, что хочется посмотреть, почитать, поиграть или купить.',
+      'Присылайте название, описание словами, скриншот или ссылку, и бот добавит это на полку.',
+      `Вся полка на сайте: ${site}`,
+    ].join('\n\n'),
+  });
   await tg(env, 'setMyCommands', {
     commands: [
       { command: 'list', description: 'Последние записи (можно: /list книги)' },
