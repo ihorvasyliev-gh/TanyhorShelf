@@ -1,7 +1,9 @@
 // Логика бота: сообщения и нажатия кнопок.
 import { tg, allowedUsers, esc, button, trimTo } from './telegram.js';
 import { searchTmdb, tmdbDetails, searchBooks, bookDetails, itemFromLink, fetchPage } from './sources.js';
-import { recognizeImage, recognizeText, searchEvents, searchPlaces, downloadTelegramFile, downloadImage } from './vision.js';
+import {
+  recognizeImage, recognizeText, guessWithWebSearch, searchEvents, searchPlaces, downloadTelegramFile, downloadImage,
+} from './vision.js';
 import {
   TYPES, STATUSES, statusLabel, insertItem, getItem, updateItem, deleteItem, listItems,
   savePending, loadPending, cardText, cardKeyboard, shortLine, formatDate, eventLine,
@@ -167,6 +169,7 @@ async function searchAndOffer(ctx, chatId, user, rawText) {
     const done = await guessFromText(ctx, chatId, rawText, forced);
     if (done) return done;
   }
+  const web = canGuess ? { text: rawText } : null;
 
   // Игры, покупки и «другое» без поиска добавляем сразу как есть.
   if (forced && !candidates.length && ['game', 'purchase', 'other'].includes(forced)) {
@@ -177,7 +180,7 @@ async function searchAndOffer(ctx, chatId, user, rawText) {
   const intro = candidates.length
     ? `Что из этого «${esc(query)}»?`
     : `Ничего не нашёл по «${esc(query)}». Добавить как есть?`;
-  return offerCandidates(ctx, chatId, { query, forced, candidates, intro });
+  return offerCandidates(ctx, chatId, { query, forced, candidates, intro, web });
 }
 
 /** Угадать название по описанию. Возвращает null, если не вышло (тогда ищем как обычно). */
@@ -193,7 +196,7 @@ async function guessFromText(ctx, chatId, rawText, forced) {
   if (seen.type === 'event' || seen.type === 'place') {
     return liveSearchAndOffer(ctx, chatId, seen.type, rawText, { statusId });
   }
-  return offerGuess(ctx, chatId, seen, { statusId });
+  return offerGuess(ctx, chatId, seen, { statusId, web: { text: rawText } });
 }
 
 /** События и места: ищем в интернете через Claude и предлагаем варианты. */
@@ -279,6 +282,26 @@ async function liveItem(c) {
   };
 }
 
+/** Кнопка «поискать в интернете»: Claude ищет по описанию (и картинке, если была). */
+async function webSearchFromPending(ctx, chatId, pending, message) {
+  const web = pending.web;
+  const msgId = message?.message_id || null;
+  if (!web) return null;
+  if (msgId) {
+    await tg(ctx.env, 'editMessageText', {
+      chat_id: chatId, message_id: msgId, text: '🔎 Ищу в интернете, это может занять до минуты…',
+    });
+  }
+  let image = null;
+  if (web.fileId) image = await downloadTelegramFile(ctx.env, web.fileId);
+  else if (web.imageUrl) image = await downloadImage(web.imageUrl);
+  const seen = await guessWithWebSearch(ctx.env, { text: web.text, image, firstGuess: web.tried || [] });
+  if (seen.error || !seen.title) {
+    return finishStatus(ctx, chatId, msgId, 'В интернете тоже не нашёл. Попробуйте описать по-другому или напишите название.');
+  }
+  return offerGuess(ctx, chatId, seen, { statusId: msgId, url: pending.url, fromWeb: true });
+}
+
 async function findCandidates(ctx, query, forced) {
   let candidates = [];
   if (forced === 'movie') candidates = await searchTmdb(ctx.env, query, 'movie', 6);
@@ -296,16 +319,21 @@ async function findCandidates(ctx, query, forced) {
 }
 
 /** Показать варианты кнопками (или обновить сообщение editMessageId). */
-async function offerCandidates(ctx, chatId, { query, forced, candidates, intro, url = null, editMessageId = null }) {
-  const pid = await savePending(ctx.db, chatId, { query, forced, candidates, url });
+async function offerCandidates(ctx, chatId, {
+  query, forced, candidates, intro, url = null, editMessageId = null, web = null, noRaw = false,
+}) {
+  if (web && !ctx.env.ANTHROPIC_API_KEY) web = null;
+  const pid = await savePending(ctx.db, chatId, { query, forced, candidates, url, web });
   const rows = candidates.map((c, i) => {
     const icon = (TYPES[c.type] || TYPES.other).icon;
     const extra = [c.year, c.author].filter(Boolean).join(', ');
     const text = c.label || `${icon} ${c.title}${extra ? ` (${extra})` : ''}`;
     return [button(trimTo(text, 60), `pk:${pid}:${i}`)];
   });
+  // Поиск в интернете дороже (несколько центов), поэтому только по кнопке.
+  if (web) rows.push([button('🔎 Нет нужного — поискать в интернете', `pk:${pid}:web`)]);
   const rawType = TYPES[forced] || TYPES.other;
-  rows.push([button(`✍️ Добавить как есть (${rawType.one.toLowerCase()})`, `pk:${pid}:raw`)]);
+  if (!noRaw) rows.push([button(`✍️ Добавить как есть (${rawType.one.toLowerCase()})`, `pk:${pid}:raw`)]);
   rows.push([button('Отмена', `pk:${pid}:x`)]);
 
   const markup = { inline_keyboard: rows };
@@ -332,7 +360,7 @@ async function onImage(ctx, chatId, user, fileId, caption) {
   const statusId = status?.result?.message_id || null;
   const file = await downloadTelegramFile(ctx.env, fileId);
   if (!file) return finishStatus(ctx, chatId, statusId, 'Не получилось скачать картинку, попробуйте ещё раз.');
-  return recognizeAndOffer(ctx, chatId, user, { file, hint: caption, statusId });
+  return recognizeAndOffer(ctx, chatId, user, { file, hint: caption, statusId, fileId });
 }
 
 async function onClipLink(ctx, chatId, user, url, note) {
@@ -347,11 +375,12 @@ async function onClipLink(ctx, chatId, user, url, note) {
     if (statusId) await tg(ctx.env, 'deleteMessage', { chat_id: chatId, message_id: statusId });
     return addFromLink(ctx, chatId, user, url, note);
   }
-  return recognizeAndOffer(ctx, chatId, user, { file, hint, statusId, url });
+  return recognizeAndOffer(ctx, chatId, user, { file, hint, statusId, url, imageUrl: page.image });
 }
 
-async function recognizeAndOffer(ctx, chatId, user, { file, hint, statusId, url = null }) {
+async function recognizeAndOffer(ctx, chatId, user, { file, hint, statusId, url = null, fileId = null, imageUrl = null }) {
   const seen = await recognizeImage(ctx.env, file.bytes, file.mime, hint || '');
+  const web = { text: hint || '', fileId, imageUrl };
   if (seen.error === 'no-ai') {
     return finishStatus(ctx, chatId, statusId, 'Распознавание картинок ещё не подключено. Напишите название текстом.');
   }
@@ -365,42 +394,65 @@ async function recognizeAndOffer(ctx, chatId, user, { file, hint, statusId, url 
       if (statusId) await tg(ctx.env, 'deleteMessage', { chat_id: chatId, message_id: statusId });
       return addFromLink(ctx, chatId, user, url, '');
     }
-    return finishStatus(ctx, chatId, statusId, 'Не узнал, что на картинке. Напишите название текстом, и я найду.');
+    if (!ctx.env.ANTHROPIC_API_KEY) {
+      return finishStatus(ctx, chatId, statusId, 'Не узнал, что на картинке. Напишите название текстом, и я найду.');
+    }
+    return offerCandidates(ctx, chatId, {
+      query: '', forced: 'other', candidates: [], web, noRaw: true, editMessageId: statusId,
+      intro: 'Не узнал, что на картинке. Можно поискать в интернете или написать название текстом.',
+    });
   }
-  return offerGuess(ctx, chatId, seen, { statusId, url });
+  return offerGuess(ctx, chatId, seen, { statusId, url, web });
 }
 
-/** Догадка модели → поиск в TMDB/Google Books → кнопки с вариантами. */
-async function offerGuess(ctx, chatId, seen, { statusId = null, url = null }) {
-  const forced = seen.type === 'unknown' ? null : seen.type;
-  if (forced === 'event' || forced === 'place') {
-    return liveSearchAndOffer(ctx, chatId, forced, [seen.title, seen.visible_text].filter(Boolean).join('. '), { statusId, url });
+/** Догадки модели → поиск каждой в TMDB/Google Books → кнопки с вариантами. */
+async function offerGuess(ctx, chatId, seen, { statusId = null, url = null, web = null, fromWeb = false } = {}) {
+  const top = seen.type === 'unknown' ? null : seen.type;
+  if (top === 'event' || top === 'place') {
+    return liveSearchAndOffer(ctx, chatId, top, [seen.title, seen.visible_text].filter(Boolean).join('. '), { statusId, url });
   }
-  const queries = [seen.title, ...seen.alt_titles].filter(Boolean);
-  let candidates = [];
-  const keys = new Set();
-  for (const q of queries) {
-    const query = forced === 'book' && seen.author ? `${q} ${seen.author}` : q;
-    for (const c of await findCandidates(ctx, query, forced)) {
-      const key = `${c.kind}:${c.media || ''}:${c.id}`;
-      if (!keys.has(key)) { keys.add(key); candidates.push(c); }
-    }
-    if (candidates.length >= 4) break;
-  }
-  // Если модель угадала год, поднимаем совпадения по году наверх.
-  if (seen.year) candidates.sort((a, b) => Number(b.year === seen.year) - Number(a.year === seen.year));
-  candidates = candidates.slice(0, 6);
+  const guesses = (seen.candidates?.length ? seen.candidates : [{ type: seen.type, title: seen.title, year: seen.year, author: seen.author }])
+    .filter((g) => g.title && g.type !== 'event' && g.type !== 'place');
 
-  const label = forced ? VISION_TYPE_LABEL[forced] : null;
+  // Каждую догадку ищем отдельно и берём лучшие совпадения, чтобы в кнопках были разные варианты.
+  const found = await Promise.all(guesses.map(async (g) => {
+    const type = g.type === 'unknown' ? null : g.type;
+    for (const q of [g.title, g.original_title].filter(Boolean)) {
+      const list = await findCandidates(ctx, type === 'book' && g.author ? `${q} ${g.author}` : q, type);
+      if (list.length) {
+        if (g.year) list.sort((x, y) => Number(y.year === g.year) - Number(x.year === g.year));
+        return list;
+      }
+    }
+    return [];
+  }));
+  const candidates = [];
+  const keys = new Set();
+  found.forEach((list, i) => {
+    let taken = 0;
+    for (const c of list) {
+      if (taken >= (i === 0 ? 2 : 1) || candidates.length >= 6) break;
+      const key = `${c.kind}:${c.media || ''}:${c.id}`;
+      if (keys.has(key)) continue;
+      keys.add(key);
+      candidates.push(c);
+      taken++;
+    }
+  });
+
+  const forced = top || 'other';
+  const label = top ? VISION_TYPE_LABEL[top] : null;
   const guess = `<b>${esc(seen.title)}</b>${seen.year ? ` (${seen.year})` : ''}${label ? `, ${label}` : ''}`;
   const unsure = seen.confidence < 0.5 ? ' Не уверен, проверьте.' : '';
+  const lead = fromWeb ? '🔎 По поиску в интернете похоже' : 'Похоже';
   const intro = candidates.length
-    ? `Похоже, это ${guess}.${unsure} Выберите вариант:`
-    : ['game', 'purchase'].includes(forced)
-      ? `Похоже, это ${guess}.${unsure} Добавить?`
-      : `Похоже, это ${guess}.${unsure} В базах не нашёл, добавить как есть?`;
+    ? `${lead}, это ${guess}.${unsure} Выберите вариант:`
+    : ['game', 'purchase'].includes(top)
+      ? `${lead}, это ${guess}.${unsure} Добавить?`
+      : `${lead}, это ${guess}.${unsure} В базах не нашёл, добавить как есть?`;
   return offerCandidates(ctx, chatId, {
-    query: seen.title, forced: forced || 'other', candidates, intro, url, editMessageId: statusId,
+    query: seen.title, forced, candidates, intro, url, editMessageId: statusId,
+    web: web ? { ...web, tried: guesses.map((g) => g.title) } : null,
   });
 }
 
@@ -548,6 +600,8 @@ async function pick(ctx, { chatId, pid, choice, message, user }) {
     await removeChoices();
     return say(ctx, chatId, 'Этот выбор устарел, напишите название ещё раз.');
   }
+
+  if (choice === 'web') return webSearchFromPending(ctx, chatId, pending, message);
 
   let data = null;
   if (choice === 'raw') {
