@@ -2,7 +2,7 @@
 import { webhookSecret } from '../../src/lib/telegram.js';
 import { handleUpdate } from '../../src/lib/bot.js';
 
-export async function onRequestPost({ request, env, waitUntil }) {
+export async function onRequestPost({ request, env }) {
   if (!env.TELEGRAM_BOT_TOKEN || !env.DB) return new Response('not configured', { status: 503 });
 
   const expected = await webhookSecret(env);
@@ -14,7 +14,8 @@ export async function onRequestPost({ request, env, waitUntil }) {
   if (!update) return new Response('bad request', { status: 400 });
 
   const siteUrl = env.SITE_URL || new URL(request.url).origin;
-  // Отвечаем Telegram сразу, а работу доделываем в фоне.
-  waitUntil(handleUpdate(update, env, siteUrl));
+  // Отвечаем Telegram, когда всё сделано. В фоне (waitUntil) работа обрывается через 30 секунд,
+  // а распознавание с веб-поиском может идти дольше; пока запрос открыт, лимита по времени нет.
+  await handleUpdate(update, env, siteUrl);
   return new Response('ok');
 }
