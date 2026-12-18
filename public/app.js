@@ -260,6 +260,8 @@ function renderCard(item) {
 function fillPoster(el, item, type) {
   const url = safeUrl(item.poster_url);
   if (url) {
+    // Скриншот товара целиком: вписываем, а не обрезаем.
+    if ((item.meta || {}).poster_kind === 'screenshot') el.classList.add('poster--contain');
     const img = document.createElement('img');
     img.src = url;
     img.alt = '';

@@ -11,6 +11,7 @@ import {
   parseMeta, ticketLine, updatePending, deletePending, findTicketQuestion, upcomingTickets,
 } from './items.js';
 import { parseTicketDate, looksLikeDate } from './dates.js';
+import { ensurePicture, findPictureOnline, pictureFromPhoto, deleteImages } from './pictures.js';
 
 const URL_RE = /https?:\/\/[^\s<>"]+/i;
 
@@ -92,6 +93,8 @@ const HELP = [
   '• Нажали «Есть билеты» у события? Я спрошу дату и время, а на сайте появится кнопка «В календарь».',
   '• Идёте в кино: <i>Мстители: Доктор Дум в Arc Cinema</i> или <i>в кино на Дюну</i>. Найду фильм и спрошу сеанс.',
   '',
+  '• Картинки бот ищет сам (скрин, страница, Википедия). Если не нашёл: кнопка «🖼 Найти картинку» (поиск в интернете, пара центов) или ответьте на карточку своей фотографией. /pictures — поискать для всех без картинки.',
+  '',
   '<b>Меню</b>',
   '• /menu — полка по категориям, кнопками.',
   '• /tickets — наши билеты, ближайшие сверху.',
@@ -154,6 +157,7 @@ async function onMessage(msg, ctx) {
   if (/^\/(start|menu)\b/i.test(text) || /^(меню|menu)$/i.test(text)) return sendMenu(ctx, chatId);
   if (/^\/help\b/i.test(text) || /^(помощь|help)$/i.test(text)) return say(ctx, chatId, HELP, { reply_markup: { inline_keyboard: [[button('📋 Меню', 'mn:home')]] } });
   if (/^\/tickets\b/i.test(text) || /^билеты$/i.test(text)) return sendTickets(ctx, chatId);
+  if (/^\/pictures\b/i.test(text) || /^картинки$/i.test(text)) return backfillPictures(ctx, chatId);
   if (/^\/id\b/i.test(text)) return say(ctx, chatId, `Ваш Telegram ID: <code>${user.id}</code>`);
 
   const listCmd = text.match(/^(?:\/list(?:@\w+)?|список)\s*(.*)$/i);
@@ -167,6 +171,7 @@ async function onMessage(msg, ctx) {
 
   // Ответ на карточку: заметка или оценка.
   const repliedId = itemIdFromMarkup(msg.reply_to_message?.reply_markup);
+  if (repliedId && msg.photo?.length) return onPhotoForCard(ctx, chatId, repliedId, msg.photo[msg.photo.length - 1].file_id);
   if (repliedId && text) return onReplyToCard(ctx, chatId, repliedId, text);
 
   // Ответ на вопрос «на какую дату билеты?».
@@ -210,7 +215,8 @@ async function addFromLink(ctx, chatId, user, url, note) {
   await tg(ctx.env, 'sendChatAction', { chat_id: chatId, action: 'typing' });
   const data = await itemFromLink(ctx.env, url);
   if (note) data.note = trimTo(note, 500);
-  const { item, duplicate } = await insertItem(ctx.db, data, user);
+  let { item, duplicate } = await insertItem(ctx.db, data, user);
+  if (!duplicate && !item.poster_url) item = await ensurePicture(ctx, item);
   return sendCard(ctx, chatId, item, { header: duplicate ? 'Это уже есть на полке:' : '✅ Добавлено' });
 }
 
@@ -369,6 +375,7 @@ async function liveItem(c) {
 async function webSearchFromPending(ctx, chatId, pending, message) {
   const web = pending.web;
   if (pending.extra?.cinema) ctx.cinema = pending.extra.cinema;
+  if (pending.extra?.fileId) ctx.photoFileId = pending.extra.fileId;
   const msgId = message?.message_id || null;
   if (!web) return null;
   if (msgId) {
@@ -477,6 +484,7 @@ async function offerCandidates(ctx, chatId, {
 }) {
   if (web && !ctx.env.ANTHROPIC_API_KEY) web = null;
   if (ctx.cinema) extra = { ...(extra || {}), cinema: ctx.cinema };
+  if (ctx.photoFileId) extra = { ...(extra || {}), fileId: ctx.photoFileId };
   const pid = await savePending(ctx.db, chatId, { query, forced, candidates, url, web, extra });
   const rows = candidates.map((c, i) => {
     const icon = (TYPES[c.type] || TYPES.other).icon;
@@ -538,6 +546,7 @@ async function onClipLink(ctx, chatId, user, url, note) {
 async function recognizeAndOffer(ctx, chatId, user, { file, hint, statusId, url = null, fileId = null, imageUrl = null }) {
   const seen = await recognizeImage(ctx.env, file.bytes, file.mime, hint || '');
   const web = { text: hint || '', fileId, imageUrl };
+  if (fileId) ctx.photoFileId = fileId; // скрин пригодится как картинка, если в базах её нет
   if (seen.error === 'no-ai') {
     return finishStatus(ctx, chatId, statusId, 'Распознавание картинок ещё не подключено. Напишите название текстом.');
   }
@@ -710,6 +719,38 @@ async function onMenu(ctx, message, a, b, c) {
   return null;
 }
 
+// ---------- картинки ----------
+
+async function onPhotoForCard(ctx, chatId, itemId, fileId) {
+  const item = await getItem(ctx.db, itemId);
+  if (!item) return say(ctx, chatId, 'Эта запись уже удалена.');
+  const updated = await pictureFromPhoto(ctx, item, fileId);
+  if (!updated) return say(ctx, chatId, 'Не получилось сохранить эту картинку, попробуйте другую.');
+  return sendCard(ctx, chatId, updated, { header: '🖼 Поставил вашу картинку' });
+}
+
+/** /pictures: бесплатно поискать картинки для записей без них. */
+async function backfillPictures(ctx, chatId) {
+  const { results } = await ctx.db
+    .prepare("SELECT * FROM items WHERE poster_url IS NULL OR poster_url = '' ORDER BY created_at DESC LIMIT 12")
+    .all();
+  if (!results.length) return say(ctx, chatId, '🖼 У всех записей уже есть картинки.');
+  await say(ctx, chatId, `🖼 Ищу картинки для ${results.length} ${results.length === 1 ? 'записи' : 'записей'}…`);
+  const left = [];
+  let found = 0;
+  for (const it of results) {
+    const updated = await ensurePicture(ctx, it);
+    if (updated?.poster_url) found += 1;
+    else left.push(it);
+  }
+  const lines = [`🖼 Нашёл картинки: ${found} из ${results.length}.`];
+  if (left.length) {
+    lines.push('', 'Без картинки остались (откройте и нажмите «🖼 Найти картинку» или ответьте на карточку фото):');
+    for (const it of left) lines.push(`${esc(shortLine(it))}  /i_${it.id}`);
+  }
+  return say(ctx, chatId, lines.join('\n'));
+}
+
 // ---------- билеты ----------
 
 /** Спросить дату и время билетов; ответ ловится следующим сообщением в чате. */
@@ -814,7 +855,7 @@ async function editCard(ctx, message, item, mode = 'main', header) {
 function itemIdFromMarkup(markup) {
   for (const row of markup?.inline_keyboard || []) {
     for (const b of row) {
-      const m = String(b.callback_data || '').match(/^(?:st|tm|dl|ty|v|dy|tk):(\d+)/);
+      const m = String(b.callback_data || '').match(/^(?:st|tm|dl|ty|v|dy|tk|pi):(\d+)/);
       if (m) return Number(m[1]);
     }
   }
@@ -866,6 +907,18 @@ async function onCallback(cq, ctx) {
     case 'op':
       await answer();
       return sendCard(ctx, message.chat.id, item);
+    case 'pi': {
+      if (item.poster_url) return answer('Картинка уже есть');
+      await answer('Ищу картинку в интернете…');
+      await tg(ctx.env, 'sendChatAction', { chat_id: message.chat.id, action: 'upload_photo' });
+      const res = await findPictureOnline(ctx, item);
+      if (!res.item.poster_url) {
+        const why = res.error === 'no-ai' ? 'Поиск в интернете не подключён.' : 'Не нашёл подходящую картинку.';
+        return say(ctx, message.chat.id, `${why} Можно ответить на карточку своей фотографией, и я поставлю её.`);
+      }
+      await tg(ctx.env, 'deleteMessage', { chat_id: message.chat.id, message_id: message.message_id });
+      return sendCard(ctx, message.chat.id, res.item, { header: '🖼 Нашёл картинку' });
+    }
     case 'tm':
       await answer();
       return tg(ctx.env, 'editMessageReplyMarkup', { chat_id: message.chat.id, message_id: message.message_id, reply_markup: cardKeyboard(item, 'type') });
@@ -883,6 +936,7 @@ async function onCallback(cq, ctx) {
       return tg(ctx.env, 'editMessageReplyMarkup', { chat_id: message.chat.id, message_id: message.message_id, reply_markup: cardKeyboard(item, 'confirm-delete') });
     case 'dy': {
       await deleteItem(ctx.db, id);
+      await deleteImages(ctx.db, id).catch(() => null);
       await answer('Удалено');
       const gone = `🗑 Удалено: <s>${esc(item.title)}</s> (удалил(а) ${esc(user.name)})`;
       const base = { chat_id: message.chat.id, message_id: message.message_id, parse_mode: 'HTML', reply_markup: { inline_keyboard: [] } };
@@ -909,6 +963,7 @@ async function pick(ctx, { chatId, pid, choice, message, user }) {
   if (choice === 'web') return webSearchFromPending(ctx, chatId, pending, message);
 
   let data = null;
+  let imageUrls = [];
   if (choice === 'raw') {
     const extra = pending.extra || {};
     data = {
@@ -918,6 +973,7 @@ async function pick(ctx, { chatId, pid, choice, message, user }) {
   } else {
     const c = pending.candidates[Number(choice)];
     if (!c) return null;
+    imageUrls = [c.data?.image].filter(Boolean);
     await tg(ctx.env, 'sendChatAction', { chat_id: chatId, action: 'typing' });
     if (c.kind === 'tmdb') data = await tmdbDetails(ctx.env, c.media, c.id);
     else if (c.kind === 'book') data = await bookDetails(ctx.env, c.id);
@@ -943,6 +999,10 @@ async function pick(ctx, { chatId, pid, choice, message, user }) {
   let { item, duplicate } = await insertItem(ctx.db, data, who);
   if (cinema && duplicate && cinema.venue) {
     item = await updateItem(ctx.db, item.id, { meta: JSON.stringify({ ...parseMeta(item.meta), venue: cinema.venue }) });
+  }
+  if (!duplicate && !item.poster_url) {
+    await tg(ctx.env, 'sendChatAction', { chat_id: chatId, action: 'upload_photo' });
+    item = await ensurePicture(ctx, item, { fileId: pending.extra?.fileId, urls: imageUrls });
   }
   await removeChoices();
   await sendCard(ctx, chatId, item, { header: duplicate ? 'Это уже есть на полке:' : '✅ Добавлено' });

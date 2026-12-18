@@ -267,6 +267,35 @@ ${GUESS_FORMAT}`;
 
 const EVENT_KINDS = new Set(['concert', 'theatre', 'comedy', 'exhibition', 'festival', 'sport', 'other']);
 
+/** Ссылка на картинку из ответа модели: только https, без пробелов. Что это правда картинка, проверяем при скачивании. */
+function imageUrl(v) {
+  const url = String(v || '').trim();
+  return /^https:\/\/[^\s"'<>]+$/i.test(url) && url.length <= 800 ? url : null;
+}
+
+function imagePrompt({ type, title, year, details }) {
+  const what = {
+    event: 'the official poster or a press photo of this show / performer',
+    place: 'a photo of this restaurant or cafe (its food or interior), from its website, Instagram or a review',
+    purchase: 'the main product photo of this exact product (e.g. from amazon.ie or the brand shop)',
+    game: 'the cover art of this video game', book: 'the cover of this book',
+  }[type] || 'a representative picture of it (poster, cover or photo)';
+  return `Two friends keep a shared list with pictures. Find a picture for this entry:
+type: ${type}; title: "${title}"${year ? `; year: ${year}` : ''}${details ? `; details: ${details}` : ''}
+Use web search to find ${what}.
+Reply with ONLY a JSON object, no prose:
+{"images":["direct image URL (.jpg/.png/.webp), best first"]}
+Give at most 3 URLs that you actually saw on the pages. If nothing found, return an empty list.`;
+}
+
+/** Найти картинку для записи через веб-поиск Claude. Возвращает { urls } или { error }. */
+export async function findImageWithClaude(env, entry) {
+  const res = await searchLive(env, imagePrompt(entry), 'image');
+  if (res.error) return res;
+  const urls = (Array.isArray(res.raw?.images) ? res.raw.images : []).map(imageUrl).filter(Boolean).slice(0, 3);
+  return { urls };
+}
+
 function eventsPrompt(query, today) {
   return `Today is ${today}. Two friends keep a shared list of things to do. One of them wrote (often in Russian):
 "${query}"
@@ -277,6 +306,7 @@ Reply with ONLY a JSON object, no prose:
 {"events":[{"title":"performer or show name","kind":"concert|theatre|comedy|exhibition|festival|sport|other",
  "date":"YYYY-MM-DD","end_date":"YYYY-MM-DD or empty","time":"HH:MM or empty","venue":"venue name","city":"city",
  "url":"official ticket or event page URL","price":"price range as written, or empty",
+ "image":"direct URL of an official image (poster, photo) as .jpg/.png/.webp seen on the pages, or empty",
  "description":"one or two sentences in Russian about the event"}]}`;
 }
 
@@ -297,6 +327,7 @@ function normalizeEvents(raw) {
       url: /^https?:\/\//i.test(url) ? url : null,
       price: clean(e.price, 60) || null,
       description: clean(e.description, 600) || null,
+      image: imageUrl(e.image),
     };
   }).filter((e) => e.title).slice(0, 6);
 }
@@ -311,7 +342,8 @@ If a specific place is named, find it. If it is a request like "good ramen in Du
 Use web search. Reply with ONLY a JSON object, no prose:
 {"places":[{"name":"place name","kind":"restaurant|cafe|bar|bakery|other","cuisine":"cuisine or speciality, in Russian",
  "address":"street address","city":"city","price":"price level like €€ or empty","rating":"rating as written, like 4.6 Google, or empty",
- "website":"official website URL or empty","description":"one or two sentences in Russian about why it is good"}]}`;
+ "website":"official website URL or empty","description":"one or two sentences in Russian about why it is good",
+ "image":"direct URL of an official image (poster, photo) as .jpg/.png/.webp seen on the pages, or empty"}]}`;
 }
 
 function normalizePlaces(raw) {
@@ -334,6 +366,7 @@ function normalizePlaces(raw) {
       url: /^https?:\/\//i.test(website) ? website : null,
       maps_url: `https://www.google.com/maps/search/?api=1&query=${encodeURIComponent(where)}`,
       description: clean(p.description, 600) || null,
+      image: imageUrl(p.image),
     };
   }).filter((p) => p.title).slice(0, 5);
 }
@@ -361,7 +394,8 @@ function productsPrompt(query) {
 "${query}"
 Use web search to find pages where this exact product can be bought, in Ireland: amazon.ie first, then the brand's own shop and big Irish or EU retailers that deliver to Ireland.
 Reply with ONLY a JSON object, no prose:
-{"products":[{"title":"product name as on the page","store":"shop name","url":"direct product page URL","price":"price with currency as on the page, or empty"}]}
+{"products":[{"title":"product name as on the page","store":"shop name","url":"direct product page URL","price":"price with currency as on the page, or empty",
+  "image":"direct URL of the main product photo as .jpg/.png/.webp seen on the page, or empty"}]}
 At most 5, best match first. Only real product pages, no search result pages.`;
 }
 
@@ -370,7 +404,10 @@ function normalizeProducts(raw) {
   const clean = (v, n = 150) => String(v || '').replace(/\s+/g, ' ').trim().slice(0, n);
   return list.map((p) => {
     const url = clean(p.url, 500);
-    return { title: clean(p.title), store: clean(p.store, 60) || null, url: /^https?:\/\//i.test(url) ? url : null, price: clean(p.price, 40) || null };
+    return {
+      title: clean(p.title), store: clean(p.store, 60) || null, url: /^https?:\/\//i.test(url) ? url : null,
+      price: clean(p.price, 40) || null, image: imageUrl(p.image),
+    };
   }).filter((p) => p.title && p.url).slice(0, 5);
 }
 

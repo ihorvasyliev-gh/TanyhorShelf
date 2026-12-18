@@ -285,5 +285,7 @@ export function cardKeyboard(item, mode = 'main') {
     const label = item.type === 'event' ? '📅 Дата билетов' : '🎫 Билеты в кино';
     tools.splice(1, 0, button(label, `tk:${id}`));
   }
-  return { inline_keyboard: [statusRow, tools] };
+  const rows = [statusRow, tools];
+  if (!item.poster_url) rows.push([button('🖼 Найти картинку', `pi:${id}`)]);
+  return { inline_keyboard: rows };
 }
