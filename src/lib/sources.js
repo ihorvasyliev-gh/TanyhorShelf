@@ -38,9 +38,12 @@ function isAnime(details) {
 }
 
 /** Поиск фильмов и сериалов. media: 'movie' | 'tv' | null (оба). */
-export async function searchTmdb(env, query, media = null, limit = 5) {
+export async function searchTmdb(env, query, media = null, limit = 5, year = null) {
   const path = media ? `/search/${media}` : '/search/multi';
-  const data = await tmdb(env, path, { query, language: 'ru-RU', include_adult: 'false' });
+  const params = { query, language: 'ru-RU', include_adult: 'false' };
+  if (year && media === 'movie') params.year = year;
+  if (year && media === 'tv') params.first_air_date_year = year;
+  const data = await tmdb(env, path, params);
   if (!data) return [];
   return (data.results || [])
     .map((r) => ({ ...r, media_type: r.media_type || media }))
