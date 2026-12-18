@@ -20,6 +20,16 @@ import { ensurePicture, findPictureOnline, pictureFromPhoto, deleteImages } from
 
 const URL_RE = /https?:\/\/[^\s<>"]+/i;
 
+/**
+ * Ссылка, «спрятанная» под текстом (Telegram entity text_link): так приходят ссылки,
+ * скопированные со страницы как заголовок, или оформленные через «Добавить ссылку».
+ */
+function hiddenLink(msg) {
+  const entities = msg.entities || msg.caption_entities || [];
+  const e = entities.find((x) => x.type === 'text_link' && /^https?:\/\//i.test(x.url || ''));
+  return e ? e.url : null;
+}
+
 // Слово в начале сообщения подсказывает тип: «книга Мастер и Маргарита».
 const PREFIXES = [
   [/^(фильм|кино|movie)(?=[\s:—-]|$)[\s:—-]*/i, 'movie'],
@@ -192,17 +202,18 @@ async function onMessage(msg, ctx) {
   // Ответ на карточку: заметка или оценка.
   const repliedId = itemIdFromMarkup(msg.reply_to_message?.reply_markup);
   if (repliedId && msg.photo?.length) return onPhotoForCard(ctx, chatId, repliedId, msg.photo[msg.photo.length - 1].file_id);
-  if (repliedId && text) return onReplyToCard(ctx, chatId, repliedId, text);
+  const hidden = text.match(URL_RE) ? null : hiddenLink(msg);
+  if (repliedId && text) return onReplyToCard(ctx, chatId, repliedId, text, hidden);
 
   // Ответ на вопрос «пришлите ссылку, где смотреть».
-  const watchLink = text && !text.startsWith('/') ? text.match(URL_RE) : null;
+  const watchLink = text && !text.startsWith('/') ? (text.match(URL_RE)?.[0] || hidden) : null;
   if (watchLink) {
     const q = await findWatchQuestion(ctx.db, chatId);
     if (q) {
       await deletePending(ctx.db, q.id);
       if (q.msgId) await tg(ctx.env, 'deleteMessage', { chat_id: chatId, message_id: q.msgId }).catch(() => null);
       const item = await getItem(ctx.db, q.watchFor);
-      if (item) return saveWatchLink(ctx, chatId, item, watchLink[0]);
+      if (item) return saveWatchLink(ctx, chatId, item, watchLink);
     }
   }
 
@@ -243,6 +254,13 @@ async function onMessage(msg, ctx) {
     }
     if (CLIP_HOSTS.test(link[0])) return onClipLink(ctx, chatId, user, link[0], rest);
     return addFromLink(ctx, chatId, user, link[0], rest);
+  }
+  // Текст-ссылка без адреса в самом тексте: добавляем по адресу, а не ищем по подписи.
+  if (hidden) {
+    const yt = parseYouTubeUrl(hidden);
+    if (yt?.isShort) return onYouTubeShort(ctx, chatId, user, yt, '');
+    if (!yt && CLIP_HOSTS.test(hidden)) return onClipLink(ctx, chatId, user, hidden, '');
+    return addFromLink(ctx, chatId, user, hidden, '');
   }
 
   return searchAndOffer(ctx, chatId, user, text);
@@ -1167,7 +1185,7 @@ async function onTicketChoice(ctx, message, pid, choice) {
   return saveTicket(ctx, chatId, item, { date: m.date, time: /^\d{1,2}:\d{2}$/.test(m.time || '') ? m.time.padStart(5, '0') : null });
 }
 
-async function onReplyToCard(ctx, chatId, itemId, text) {
+async function onReplyToCard(ctx, chatId, itemId, text, hidden = null) {
   const item = await getItem(ctx.db, itemId);
   if (!item) return say(ctx, chatId, 'Эта запись уже удалена.');
   const rating = text.match(/^(\d{1,2})(?:\s*\/\s*10)?$/);
@@ -1180,6 +1198,7 @@ async function onReplyToCard(ctx, chatId, itemId, text) {
   if (link && canWatch(item) && text.replace(link[0], '').trim() === '') {
     return saveWatchLink(ctx, chatId, item, link[0]);
   }
+  if (hidden && canWatch(item)) return saveWatchLink(ctx, chatId, item, hidden);
   if (text === '-' || text === '—') {
     await updateItem(ctx.db, itemId, { note: null });
     return say(ctx, chatId, `Заметка для «${esc(item.title)}» удалена.`);
