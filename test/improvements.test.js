@@ -358,6 +358,23 @@ test('runCron sets the bot up once after a deploy and is throttled', async () =>
     });
     assert.equal(methods.filter((m) => m === 'setWebhook').length, 1);
     assert.ok(methods.includes('setChatMenuButton'));
+    // Кнопка «📋 Меню» под полем ввода приходит обоим один раз.
+    assert.equal(methods.filter((m) => m === 'sendMessage').length, 2);
+  } finally {
+    db.close();
+  }
+});
+
+test('the «📋 Меню» button under the input opens the menu; /start gives the button', async () => {
+  const db = createTestDb();
+  try {
+    const { calls } = await run(db, [msg('📋 Меню'), msg('/start')]);
+    const sent = calls.filter((c) => c.method === 'sendMessage');
+    assert.ok(sent[0].body.reply_markup.inline_keyboard, 'menu with categories');
+    const kb = sent.find((c) => c.body.reply_markup?.keyboard);
+    assert.equal(kb.body.reply_markup.keyboard[0][0].text, '📋 Меню');
+    assert.equal(kb.body.reply_markup.is_persistent, true);
+    assert.equal(sent.length, 3);
   } finally {
     db.close();
   }

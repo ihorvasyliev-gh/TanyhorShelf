@@ -22,6 +22,7 @@ import {
   parseAction, isShelfQuestion, endsWithQuestion, splitList, parseProgress, parseEdit, splitYear, parsePickCommand,
 } from './intent.js';
 import { parseTicketDate, looksLikeDate } from './dates.js';
+import { MENU_REPLY_KEYBOARD } from './setup.js';
 import { ensurePicture, findPictureOnline, pictureFromPhoto, deleteImages } from './pictures.js';
 
 const URL_RE = /https?:\/\/[^\s<>"]+/i;
@@ -199,7 +200,11 @@ async function onMessage(msg, ctx) {
   // Голосовое: расшифровываем и дальше работаем как с текстом.
   if ((msg.voice || msg.audio) && !text) return onVoice(ctx, msg, user);
 
-  if (/^\/(start|menu)\b/i.test(text) || /^(меню|menu)$/i.test(text)) return sendMenu(ctx, chatId);
+  if (/^\/start\b/i.test(text) && msg.chat.type === 'private') {
+    await say(ctx, chatId, 'Кнопка «📋 Меню» всегда под полем ввода.', { reply_markup: MENU_REPLY_KEYBOARD });
+    return sendMenu(ctx, chatId);
+  }
+  if (/^\/(start|menu)\b/i.test(text) || /^(?:📋\s*)?(меню|menu)$/iu.test(text)) return sendMenu(ctx, chatId);
   if (/^\/help\b/i.test(text) || /^(помощь|help)$/i.test(text)) return say(ctx, chatId, HELP, { reply_markup: { inline_keyboard: [[button('📋 Меню', 'mn:home')]] } });
   if (/^\/tickets\b/i.test(text) || /^билеты$/i.test(text)) return sendTickets(ctx, chatId);
   if (/^\/pictures\b/i.test(text) || /^картинки$/i.test(text)) return backfillPictures(ctx, chatId);
