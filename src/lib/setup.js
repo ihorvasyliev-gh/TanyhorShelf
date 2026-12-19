@@ -1,11 +1,38 @@
 // Настройка бота: вебхук, описание, команды и кнопка меню (сайт внутри Telegram).
 // Запускается при открытии /telegram/setup и сама после нового деплоя (см. cron.js),
 // поэтому после обновления кода ничего открывать вручную не нужно.
-import { tg, webhookSecret } from './telegram.js';
+import { tg, webhookSecret, allowedUsers } from './telegram.js';
 import { kvGet, kvSet } from './kv.js';
 
 // Меняйте, когда добавляете команды или новые типы апдейтов: бот перенастроится сам.
-export const SETUP_VERSION = '2026-12-19.1';
+export const SETUP_VERSION = '2026-12-19.2';
+
+// Постоянная кнопка «📋 Меню» под полем ввода (в личке с ботом). Меняйте версию, чтобы разослать заново.
+export const MENU_KB_VERSION = '1';
+export const MENU_BUTTON_TEXT = '📋 Меню';
+export const MENU_REPLY_KEYBOARD = {
+  keyboard: [[{ text: MENU_BUTTON_TEXT }]],
+  resize_keyboard: true,
+  is_persistent: true,
+  input_field_placeholder: 'Название, ссылка, скрин или голосовое',
+};
+
+/** Один раз присылает каждому из ALLOWED_USERS кнопку «📋 Меню» под полем ввода. */
+export async function sendMenuKeyboards(env) {
+  if (await kvGet(env.DB, 'menu_kb') === MENU_KB_VERSION) return null;
+  const sent = [];
+  for (const id of allowedUsers(env).keys()) {
+    const res = await tg(env, 'sendMessage', {
+      chat_id: id,
+      text: 'Кнопка «📋 Меню» теперь всегда под полем ввода.',
+      reply_markup: MENU_REPLY_KEYBOARD,
+    }).catch(() => null);
+    if (res?.ok) sent.push(id);
+  }
+  // Кто ещё не писал боту, получит кнопку на /start.
+  await kvSet(env.DB, 'menu_kb', MENU_KB_VERSION);
+  return sent.length;
+}
 
 export const COMMANDS = [
   { command: 'menu', description: '📋 Полка по категориям' },
@@ -72,6 +99,9 @@ export async function autoSetup(env, origin) {
   if (!env.TELEGRAM_BOT_TOKEN || !env.DB || !isMainHost(env, origin)) return null;
   if (await kvGet(env.DB, 'setup_version') === SETUP_VERSION) return null;
   const res = await runSetup(env, origin, { dropPending: false });
-  if (res.ok) await kvSet(env.DB, 'setup_version', SETUP_VERSION);
+  if (res.ok) {
+    await kvSet(env.DB, 'setup_version', SETUP_VERSION);
+    res.menu_keyboards = await sendMenuKeyboards(env);
+  }
   return res;
 }
