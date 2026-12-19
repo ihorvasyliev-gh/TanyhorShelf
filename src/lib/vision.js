@@ -180,6 +180,25 @@ function claudeClient(env, timeout = 60_000) {
   });
 }
 
+// Кэш промптов: одинаковое начало запроса Claude читает из кэша в 20 раз дешевле обычного ввода (Opus 5.5 и Sonnet 5.5).
+// Запись в кэш стоит на 25% дороже, живёт 5 минут и продлевается каждым попаданием,
+// поэтому выгода — когда запросы идут подряд: несколько скриншотов, поиск с несколькими заходами.
+const CACHE = { type: 'ephemeral' };
+
+/** Неизменные инструкции — в system с отметкой кэша: следующий такой же запрос прочитает их из кэша. */
+function cachedSystem(text) {
+  return [{ type: 'text', text, cache_control: CACHE }];
+}
+
+/** Строка в лог: сколько токенов ушло и сколько из них взято из кэша (видно в логах Cloudflare). */
+function logUsage(label, msg) {
+  const u = msg?.usage;
+  if (!u) return;
+  const searches = u.server_tool_use?.web_search_requests;
+  console.log(`claude ${label} ${msg.model || ''}: in=${u.input_tokens || 0} cache_read=${u.cache_read_input_tokens || 0} `
+    + `cache_write=${u.cache_creation_input_tokens || 0} out=${u.output_tokens || 0}${searches ? ` searches=${searches}` : ''}`);
+}
+
 function claudeParams(env, model, content, extra) {
   const params = {
     model,
@@ -201,14 +220,18 @@ function claudeText(msg) {
   return msg.content.filter((b) => b.type === 'text').map((b) => b.text).join('');
 }
 
-/** Одна догадка Claude без веб-поиска, ответ строго по схеме. parts — картинка (или ничего). */
-async function guessWithClaude(env, parts, prompt, model, effort) {
+/**
+ * Одна догадка Claude без веб-поиска, ответ строго по схеме.
+ * system — неизменные инструкции (кэшируются), parts — картинка (или ничего), text — то, что меняется от раза к разу.
+ */
+async function guessWithClaude(env, { label, system, parts = [], text, model, effort }) {
   const client = claudeClient(env);
   const output = { format: { type: 'json_schema', schema: SCHEMA } };
   if (effort) output.effort = effort;
   const msg = await client.beta.messages.create(
-    claudeParams(env, model, [...parts, { type: 'text', text: prompt }], { output_config: output }),
+    claudeParams(env, model, [...parts, { type: 'text', text }], { system: cachedSystem(system), output_config: output }),
   );
+  logUsage(label, msg);
   if (msg.stop_reason === 'refusal') {
     console.log(`guess ${model}: refusal ${msg.stop_details?.category || ''}`);
     return null;
@@ -218,8 +241,12 @@ async function guessWithClaude(env, parts, prompt, model, effort) {
   return result ? { ...result, model: msg.model || model } : null;
 }
 
-/** Запрос с веб-поиском. Поиск идёт на стороне API; если он не уложился в один ответ (pause_turn), продолжаем. */
-async function runWithWebSearch(env, client, model, content, maxUses = 3) {
+/**
+ * Запрос с веб-поиском. Поиск идёт на стороне API; если он не уложился в один ответ (pause_turn), продолжаем.
+ * Внутри одного запроса Claude ищет несколько раз и каждый раз перечитывает всё найденное раньше.
+ * С включённым кэшем API сам ставит отметку после каждого результата поиска, и перечитывание идёт по цене кэша.
+ */
+async function runWithWebSearch(env, client, model, content, maxUses = 3, label = 'web') {
   const messages = [{ role: 'user', content }];
   let container;
   let msg;
@@ -228,8 +255,10 @@ async function runWithWebSearch(env, client, model, content, maxUses = 3) {
       tools: [{ type: 'web_search_20260318', name: 'web_search', max_uses: maxUses }],
     });
     params.messages = messages;
+    params.cache_control = CACHE;
     if (container) params.container = container;
     msg = await client.beta.messages.create(params);
+    logUsage(label, msg);
     if (msg.container?.id) container = msg.container.id;
     if (msg.stop_reason !== 'pause_turn') break;
     messages.push({ role: 'assistant', content: msg.content });
@@ -255,7 +284,7 @@ ${text ? `The user's message or caption:\n"${String(text).slice(0, 1000)}"\n` : 
 Use web search to find what they mean: search for key plot details, quotes, visible text, actor or character names, in Russian and in English.
 ${GUESS_FORMAT}`;
   try {
-    const msg = await runWithWebSearch(env, claudeClient(env, 120_000), model, [...parts, { type: 'text', text: prompt }]);
+    const msg = await runWithWebSearch(env, claudeClient(env, 120_000), model, [...parts, { type: 'text', text: prompt }], 3, 'web-guess');
     if (!msg) return { error: 'failed' };
     const result = normalize(parseVisionJson(claudeText(msg)));
     if (!result) {
@@ -379,7 +408,7 @@ async function searchLive(env, prompt, label) {
   if (!env.ANTHROPIC_API_KEY) return { error: 'no-ai' };
   const model = claudeModels(env).search;
   try {
-    const msg = await runWithWebSearch(env, claudeClient(env, 120_000), model, [{ type: 'text', text: prompt }], 5);
+    const msg = await runWithWebSearch(env, claudeClient(env, 120_000), model, [{ type: 'text', text: prompt }], 5, label);
     if (!msg) return { error: 'failed' };
     const raw = parseVisionJson(claudeText(msg));
     if (!raw) {
@@ -475,12 +504,15 @@ export async function recognizeImage(env, bytes, mime = 'image/jpeg', hint = '')
   if (!env.ANTHROPIC_API_KEY && !env.AI) return { error: 'no-ai' };
   const base64 = toBase64(bytes);
   const extra = hint ? `\n\nExtra context from the user or the page: ${hint.slice(0, 500)}` : '';
-  const prompt = PROMPT + extra;
 
   if (env.ANTHROPIC_API_KEY && CLAUDE_MEDIA.has(mime) && base64.length < 5_000_000) {
     try {
       const image = { type: 'image', source: { type: 'base64', media_type: mime, data: base64 } };
-      const result = await guessWithClaude(env, [image], prompt, claudeModels(env).vision);
+      // Инструкции одинаковые для всех скриншотов и уходят в кэш; меняются только картинка и подпись.
+      const result = await guessWithClaude(env, {
+        label: 'vision', system: PROMPT, parts: [image], model: claudeModels(env).vision,
+        text: hint ? `Extra context from the user or the page: ${hint.slice(0, 500)}` : 'Identify the title shown in this screenshot.',
+      });
       if (result) return result;
     } catch (err) {
       console.log(`vision claude failed: ${err && err.status || ''} ${err && err.message || err}`);
@@ -517,10 +549,14 @@ export async function recognizeImage(env, bytes, mime = 'image/jpeg', hint = '')
 /** Описание словами («фильм, где подменили маму») → название. Только через Claude. */
 export async function recognizeText(env, text) {
   if (!env.ANTHROPIC_API_KEY) return { error: 'no-ai' };
-  const prompt = `${TEXT_PROMPT}\n\nThe user's message:\n${String(text).slice(0, 1000)}`;
   try {
     // Описание — задача на знания, долго думать не нужно: effort low делает ответ дешёвым.
-    return (await guessWithClaude(env, [], prompt, claudeModels(env).text, 'low')) || { error: 'failed' };
+    // Инструкции (TEXT_PROMPT) кэшируются, меняется только сообщение пользователя.
+    const seen = await guessWithClaude(env, {
+      label: 'text', system: TEXT_PROMPT, model: claudeModels(env).text, effort: 'low',
+      text: `The user's message:\n${String(text).slice(0, 1000)}`,
+    });
+    return seen || { error: 'failed' };
   } catch (err) {
     console.log(`text recognition failed: ${err && err.status || ''} ${err && err.message || err}`);
     return { error: 'failed' };
@@ -582,6 +618,9 @@ const PICK_SCHEMA = {
   additionalProperties: false,
 };
 
+const PICK_SYSTEM = `Two people share a list of things they want to watch, read, play or do. One of them asks (in Russian) for something from it.
+Pick up to 3 entries from their list that fit the request best. Use only ids from the list.`;
+
 /**
  * «что-то лёгкое на вечер вдвоём»: Claude выбирает до трёх записей из списка «Хочу».
  * items — записи полки; отправляем только короткие строки (название, год, жанры, длительность, заметка).
@@ -601,16 +640,19 @@ export async function pickFromShelf(env, request, items) {
     ].filter(Boolean).join('; ');
     return `#${it.id} ${it.title}${it.original_title ? ` (${it.original_title})` : ''} — ${bits}`;
   });
-  const prompt = `Two people share a list of things they want to watch, read, play or do. One of them asks (in Russian):
-"${String(request).slice(0, 300)}"
-Pick up to 3 entries from their list that fit the request best. Use only ids from the list.
-The list:
-${lines.join('\n')}`;
+  // Сначала список (он не меняется между запросами подряд — кэшируем его), в конце — пожелание.
+  // «Ещё варианты» и новое пожелание через пару минут читают список из кэша.
+  const content = [
+    { type: 'text', text: `Their list:\n${lines.join('\n')}`, cache_control: CACHE },
+    { type: 'text', text: `The request:\n"${String(request).slice(0, 300)}"` },
+  ];
   try {
     const client = claudeClient(env);
-    const msg = await client.beta.messages.create(claudeParams(env, claudeModels(env).search, [{ type: 'text', text: prompt }], {
+    const msg = await client.beta.messages.create(claudeParams(env, claudeModels(env).search, content, {
+      system: PICK_SYSTEM,
       output_config: { format: { type: 'json_schema', schema: PICK_SCHEMA }, effort: 'low' },
     }));
+    logUsage('pick', msg);
     if (msg.stop_reason === 'refusal') return { error: 'failed' };
     const raw = parseVisionJson(claudeText(msg));
     const known = new Set(items.map((it) => Number(it.id)));
