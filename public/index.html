@@ -8,6 +8,8 @@
   <meta name="theme-color" content="#14131a">
   <link rel="icon" href="/favicon.svg" type="image/svg+xml">
   <link rel="stylesheet" href="/style.css">
+  <!-- Нужен, когда полку открывают из бота: Telegram передаёт, кто смотрит, и полку можно править. -->
+  <script src="https://telegram.org/js/telegram-web-app.js"></script>
 </head>
 <body>
   <header class="top">
@@ -15,7 +17,7 @@
       <h1 class="logo">Полка</h1>
       <label class="search">
         <span class="visually-hidden">Поиск</span>
-        <input id="search" type="search" placeholder="Поиск по названию, автору, заметкам…" autocomplete="off">
+        <input id="search" type="search" placeholder="Поиск: дюна, Гослинг, комедии хочу…" autocomplete="off">
       </label>
       <a class="bot-link" href="https://t.me/tanyhorshelf_bot" target="_blank" rel="noopener"
          title="Открыть бота в Telegram">
@@ -35,7 +37,10 @@
       </div>
     </nav>
 
-    <p class="summary" id="summary" aria-live="polite"></p>
+    <div class="summary-row">
+      <p class="summary" id="summary" aria-live="polite"></p>
+      <button class="btn btn--ghost btn--small" id="random" type="button" hidden>🎲 Случайное из «Хочу»</button>
+    </div>
     <section class="grid" id="grid" aria-label="Записи"></section>
     <div class="empty" id="empty" hidden></div>
   </main>
@@ -60,6 +65,8 @@
       </div>
     </article>
   </template>
+
+  <div class="toast" id="toast" role="status" hidden></div>
 
   <script src="/app.js" type="module"></script>
 </body>

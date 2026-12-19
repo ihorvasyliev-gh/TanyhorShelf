@@ -1,0 +1,77 @@
+// Настройка бота: вебхук, описание, команды и кнопка меню (сайт внутри Telegram).
+// Запускается при открытии /telegram/setup и сама после нового деплоя (см. cron.js),
+// поэтому после обновления кода ничего открывать вручную не нужно.
+import { tg, webhookSecret } from './telegram.js';
+import { kvGet, kvSet } from './kv.js';
+
+// Меняйте, когда добавляете команды или новые типы апдейтов: бот перенастроится сам.
+export const SETUP_VERSION = '2026-12-19.1';
+
+export const COMMANDS = [
+  { command: 'menu', description: '📋 Полка по категориям' },
+  { command: 'random', description: '🎲 Что выбрать (можно: /random комедия до 2 часов)' },
+  { command: 'find', description: '🔎 Поиск по полке (/find дюна, /find Таня книги)' },
+  { command: 'suggest', description: '🎯 Что нам может понравиться' },
+  { command: 'tickets', description: '🎫 Наши билеты' },
+  { command: 'list', description: 'Последние записи (можно: /list видео)' },
+  { command: 'pictures', description: '🖼 Найти картинки, где их нет' },
+  { command: 'help', description: 'Как пользоваться' },
+  { command: 'id', description: 'Мой Telegram ID' },
+];
+
+/** Основной адрес, а не превью-деплой вроде abc123.tanyhorshelf.pages.dev. */
+export function isMainHost(env, origin) {
+  const host = new URL(origin).hostname;
+  if (env.SITE_URL) return new URL(env.SITE_URL).hostname === host;
+  return !(host.endsWith('.pages.dev') && host.split('.').length > 3) && host !== 'localhost' && host !== '127.0.0.1';
+}
+
+export async function runSetup(env, origin, { dropPending = false } = {}) {
+  const me = await tg(env, 'getMe', {});
+  if (!me.ok) return { ok: false, error: 'Telegram не принял токен бота.', details: me.description };
+
+  const site = (env.SITE_URL || origin).replace(/\/$/, '');
+  const hook = await tg(env, 'setWebhook', {
+    url: `${origin}/telegram/webhook`,
+    secret_token: await webhookSecret(env),
+    allowed_updates: ['message', 'callback_query', 'inline_query'],
+    drop_pending_updates: dropPending,
+  });
+  // Описание бота со ссылкой на сайт: короткое видно в профиле, длинное — в пустом чате до /start.
+  await tg(env, 'setMyShortDescription', {
+    short_description: `Полка: что посмотреть, почитать и купить. Сайт: ${site}`.slice(0, 120),
+  });
+  await tg(env, 'setMyDescription', {
+    description: [
+      'Общая полка того, что хочется посмотреть, почитать, поиграть или купить.',
+      'Присылайте название, описание словами, голосовое, скриншот или ссылку, и бот добавит это на полку.',
+      `Вся полка на сайте: ${site}`,
+    ].join('\n\n'),
+  });
+  // Кнопка слева от поля ввода открывает сайт прямо в Telegram, и там можно менять статус, оценку и заметки.
+  const menu = await tg(env, 'setChatMenuButton', {
+    menu_button: { type: 'web_app', text: 'Полка', web_app: { url: site } },
+  });
+  if (!menu.ok) await tg(env, 'setChatMenuButton', { menu_button: { type: 'commands' } });
+  await tg(env, 'setMyCommands', { commands: COMMANDS });
+
+  return {
+    ok: hook.ok,
+    bot: `@${me.result.username}`,
+    inline_mode: Boolean(me.result.supports_inline_queries),
+    webhook: `${origin}/telegram/webhook`,
+    telegram: hook.description,
+    menu_button: menu.ok ? 'web_app' : 'commands',
+    allowed_users_configured: Boolean(env.ALLOWED_USERS),
+    version: SETUP_VERSION,
+  };
+}
+
+/** Перенастроить бота, если код новее последней настройки. Возвращает результат или null. */
+export async function autoSetup(env, origin) {
+  if (!env.TELEGRAM_BOT_TOKEN || !env.DB || !isMainHost(env, origin)) return null;
+  if (await kvGet(env.DB, 'setup_version') === SETUP_VERSION) return null;
+  const res = await runSetup(env, origin, { dropPending: false });
+  if (res.ok) await kvSet(env.DB, 'setup_version', SETUP_VERSION);
+  return res;
+}

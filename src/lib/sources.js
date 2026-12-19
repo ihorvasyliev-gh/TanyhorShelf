@@ -53,8 +53,48 @@ export async function searchTmdb(env, query, media = null, limit = 5, year = nul
       const title = r.title || r.name;
       const year = yearOf(r.release_date || r.first_air_date);
       const type = r.media_type === 'movie' ? 'movie' : (isAnime(r) ? 'anime' : 'series');
-      return { kind: 'tmdb', media: r.media_type, id: r.id, type, title, year };
+      const original = r.original_title || r.original_name || null;
+      return {
+        kind: 'tmdb', media: r.media_type, id: r.id, type, title, year,
+        original_title: original && original !== title ? original : null,
+        popularity: Math.round((Number(r.popularity) || 0) * 10) / 10,
+      };
     });
+}
+
+/** Похожее на фильм или сериал (рекомендации TMDB), в том же виде, что и поиск. */
+export async function tmdbRecommendations(env, media, id, limit = 8) {
+  const data = await tmdb(env, `/${media}/${id}/recommendations`, { language: 'ru-RU' });
+  if (!data) return [];
+  return (data.results || [])
+    .filter((r) => r && (r.title || r.name))
+    .slice(0, limit)
+    .map((r) => {
+      const title = r.title || r.name;
+      return {
+        kind: 'tmdb', media, id: r.id, type: media === 'movie' ? 'movie' : (isAnime(r) ? 'anime' : 'series'),
+        title, year: yearOf(r.release_date || r.first_air_date),
+        popularity: Math.round((Number(r.popularity) || 0) * 10) / 10,
+      };
+    });
+}
+
+/** Режиссёр, главные актёры, страны, язык и ключевые слова: по ним потом ищется полка. */
+function peopleMeta(d, media) {
+  const meta = {};
+  const cast = (d.credits?.cast || []).slice(0, 5).map((c) => c.name).filter(Boolean);
+  if (cast.length) meta.cast = cast;
+  const director = media === 'movie'
+    ? (d.credits?.crew || []).filter((c) => c.job === 'Director').map((c) => c.name).slice(0, 2).join(', ')
+    : (d.created_by || []).map((c) => c.name).slice(0, 2).join(', ');
+  if (director) meta.director = director;
+  const countries = [...new Set([...(d.origin_country || []), ...(d.production_countries || []).map((c) => c.iso_3166_1)])]
+    .filter(Boolean).slice(0, 4);
+  if (countries.length) meta.countries = countries;
+  if (d.original_language) meta.lang = d.original_language;
+  const kw = (d.keywords?.keywords || d.keywords?.results || []).map((k) => k.name).filter(Boolean).slice(0, 10);
+  if (kw.length) meta.keywords = kw;
+  return meta;
 }
 
 /** Полная карточка фильма или сериала из TMDB. */
@@ -84,7 +124,7 @@ export function watchProviders(data, region = WATCH_REGION) {
 }
 
 export async function tmdbDetails(env, media, id) {
-  const d = await tmdb(env, `/${media}/${id}`, { language: 'ru-RU', append_to_response: 'watch/providers' });
+  const d = await tmdb(env, `/${media}/${id}`, { language: 'ru-RU', append_to_response: 'watch/providers,credits,keywords' });
   if (!d) return null;
   let overview = d.overview;
   if (!overview) {
@@ -92,13 +132,14 @@ export async function tmdbDetails(env, media, id) {
     overview = en?.overview || null;
   }
   const genres = (d.genres || []).map((g) => g.name).filter(Boolean);
-  const meta = { genres };
+  const meta = { genres, ...peopleMeta(d, media) };
   if (d.vote_average) meta.tmdb_rating = Math.round(d.vote_average * 10) / 10;
   const watch = watchProviders(d['watch/providers']);
   if (watch) meta.watch = watch;
 
   if (media === 'movie') {
     if (d.runtime) meta.runtime = d.runtime;
+    if (d.release_date) meta.release_date = d.release_date;
     return {
       type: isAnime(d) ? 'anime' : 'movie',
       title: d.title,
@@ -115,6 +156,8 @@ export async function tmdbDetails(env, media, id) {
   if (d.number_of_seasons) meta.seasons = d.number_of_seasons;
   if (d.number_of_episodes) meta.episodes = d.number_of_episodes;
   if (d.status) meta.tv_status = d.status;
+  if (d.last_episode_to_air?.season_number) meta.last_season = d.last_episode_to_air.season_number;
+  if (d.next_episode_to_air?.air_date) meta.next_air = d.next_episode_to_air.air_date;
   return {
     type: isAnime(d) ? 'anime' : 'series',
     title: d.name,
@@ -152,20 +195,27 @@ function httpsImage(url) {
 export async function searchBooks(env, query, limit = 5) {
   const url = new URL(`${booksBase(env)}/books/v1/volumes`);
   url.searchParams.set('q', query);
-  url.searchParams.set('maxResults', String(limit));
+  // Берём с запасом: Google Books часто отдаёт несколько изданий одной книги, их склеиваем.
+  url.searchParams.set('maxResults', String(Math.min(40, Math.max(limit * 3, 10))));
   url.searchParams.set('printType', 'books');
   if (env.GOOGLE_BOOKS_KEY) url.searchParams.set('key', env.GOOGLE_BOOKS_KEY);
   const res = await fetch(url).catch(() => null);
   if (!res || !res.ok) return [];
   const data = await res.json();
-  return (data.items || []).slice(0, limit).map((v) => ({
-    kind: 'book',
-    id: v.id,
-    type: 'book',
-    title: v.volumeInfo?.title || 'Без названия',
-    year: yearOf(v.volumeInfo?.publishedDate),
-    author: (v.volumeInfo?.authors || []).join(', ') || null,
-  }));
+  const groups = new Map();
+  for (const v of data.items || []) {
+    const info = v.volumeInfo || {};
+    const title = info.title || 'Без названия';
+    const author = (info.authors || []).join(', ') || null;
+    const key = `${title.toLowerCase().replace(/ё/g, 'е').replace(/[^\p{L}\p{N}]+/gu, ' ').trim()}|${(info.authors || [''])[0].toLowerCase()}`;
+    // Лучшее издание: с обложкой и описанием, на русском — плюс.
+    const score = (info.imageLinks ? 2 : 0) + (info.description ? 1 : 0) + (info.language === 'ru' ? 1 : 0);
+    const entry = { kind: 'book', id: v.id, type: 'book', title, year: yearOf(info.publishedDate), author, score };
+    const prev = groups.get(key);
+    if (!prev) groups.set(key, entry);
+    else if (score > prev.score) groups.set(key, { ...entry, year: prev.year && entry.year ? Math.min(prev.year, entry.year) : entry.year || prev.year });
+  }
+  return [...groups.values()].slice(0, limit).map(({ score, ...c }) => c);
 }
 
 export async function bookDetails(env, id) {
