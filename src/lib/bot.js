@@ -294,7 +294,9 @@ async function addFromLink(ctx, chatId, user, url, note, { preset = null } = {})
   if (note) data.note = trimTo(note, 500);
   let { item, duplicate } = await insertItem(ctx.db, data, user);
   if (!duplicate && !item.poster_url) item = await ensurePicture(ctx, item);
-  return sendCard(ctx, chatId, item, { header: duplicate ? 'Это уже есть на полке:' : '✅ Добавлено' });
+  const sent = await sendCard(ctx, chatId, item, { header: duplicate ? 'Это уже есть на полке:' : '✅ Добавлено' });
+  if (!duplicate) notifyOthers(ctx, chatId, user, item);
+  return sent;
 }
 
 async function searchAndOffer(ctx, chatId, user, rawText) {
@@ -504,7 +506,9 @@ async function urlLookupFromPending(ctx, chatId, pending, msgId, user) {
     item = await ensurePicture(ctx, item, { urls: r.image ? [r.image] : [] });
   }
   if (msgId) await tg(ctx.env, 'deleteMessage', { chat_id: chatId, message_id: msgId });
-  return sendCard(ctx, chatId, item, { header: duplicate ? 'Это уже есть на полке:' : '✅ Добавлено' });
+  const sent = await sendCard(ctx, chatId, item, { header: duplicate ? 'Это уже есть на полке:' : '✅ Добавлено' });
+  if (!duplicate) notifyOthers(ctx, chatId, who, item);
+  return sent;
 }
 
 /** Ссылка на поиск в магазине, если модель узнала магазин (пока только Amazon). */
@@ -1246,6 +1250,28 @@ async function saveWatchLink(ctx, chatId, item, url) {
   return sendCard(ctx, chatId, updated, { header: '📺 Ссылка «где смотреть» сохранена' });
 }
 
+// ---------- уведомления ----------
+
+/**
+ * Новая запись на полке: присылаем карточку остальным из ALLOWED_USERS в личку.
+ * Кто уже видит карточку в этом же чате (личка или общая группа), второй раз её не получит.
+ * Выключить: переменная NOTIFY_NEW_ITEMS = off.
+ */
+function notifyOthers(ctx, chatId, user, item) {
+  if (/^(off|no|false|0)$/i.test(String(ctx.env.NOTIFY_NEW_ITEMS || '').trim())) return;
+  const header = `🆕 <b>${esc(user?.name || 'Кто-то')}</b> — новое на полке:`;
+  for (const id of ctx.users.keys()) {
+    if (id === user?.id || id === chatId) continue;
+    ctx.later.push((async () => {
+      if (chatId < 0) {
+        const m = await tg(ctx.env, 'getChatMember', { chat_id: chatId, user_id: id }).catch(() => null);
+        if (['creator', 'administrator', 'member'].includes(m?.result?.status) || m?.result?.is_member) return;
+      }
+      await sendCard(ctx, id, item, { header });
+    })().catch((err) => console.log(`notify ${id} failed: ${err}`)));
+  }
+}
+
 // ---------- карточка ----------
 
 export async function sendCard(ctx, chatId, item, { header, randomType = null } = {}) {
@@ -1481,6 +1507,7 @@ async function pick(ctx, { chatId, pid, choice, message, user }) {
     ? (duplicate ? 'Это уже есть на полке (видео убрал):' : '✅ Заменил видео на:')
     : (duplicate ? 'Это уже есть на полке:' : '✅ Добавлено');
   await sendCard(ctx, chatId, item, { header });
+  if (!duplicate) notifyOthers(ctx, chatId, who, item);
   // Идём в кино: сразу спросим сеанс.
   if (cinema) return askTicketDate(ctx, chatId, item);
   return null;
