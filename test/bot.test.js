@@ -276,11 +276,11 @@ test('/find and /random work end-to-end through handleUpdate', async () => {
       await handleUpdate(makeMsg('/random видео'), { ...BASE_ENV, DB: db }, 'https://shelf.pages.dev');
     });
 
-    const findMsg = tgCalls.find((c) => c.method === 'sendMessage' && /Нашёл на полке/.test(c.body.text));
+    const findMsg = tgCalls.find((c) => c.method === 'sendMessage' && /На полке \(1\)/.test(c.body.text));
     assert.ok(findMsg);
     assert.equal(findMsg.body.reply_markup.inline_keyboard[0][0].callback_data, 'op:2');
 
-    const randMsg = tgCalls.find((c) => c.method === 'sendMessage' && /Случайный выбор/.test(c.body.text));
+    const randMsg = tgCalls.find((c) => c.method === 'sendMessage' && /🎲 Выбор/.test(c.body.text));
     assert.ok(randMsg);
     assert.match(randMsg.body.text, /Stop Hating Our Youth \| FIBE/);
   } finally {

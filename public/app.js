@@ -1,5 +1,9 @@
 // Полка: читает /api/items и показывает карточки с фильтрами.
 // Все строки из базы вставляются только через textContent.
+// Открытая из бота (Telegram Mini App) полка ещё и правится: статус, оценка, заметка, «тоже хочу».
+import { searchList, wantersOf } from '/lib/search.js';
+
+const tgApp = window.Telegram?.WebApp?.initData ? window.Telegram.WebApp : null;
 
 /** Фильмы, сериалы и аниме: для них показываем, где посмотреть. */
 const WATCH_TYPES = new Set(['movie', 'series', 'anime']);
@@ -44,7 +48,7 @@ const PROGRESS_LABEL = {
 const MONTHS = ['января', 'февраля', 'марта', 'апреля', 'мая', 'июня', 'июля', 'августа', 'сентября', 'октября', 'ноября', 'декабря'];
 const today = new Intl.DateTimeFormat('en-CA', { timeZone: 'Europe/Dublin' }).format(new Date());
 
-const state = { items: [], type: 'all', status: 'all', who: 'all', sort: 'newest', q: '', itemId: null };
+const state = { items: [], type: 'all', status: 'all', who: 'all', sort: 'newest', q: '', itemId: null, me: null };
 
 const $ = (sel) => document.querySelector(sel);
 const grid = $('#grid');
@@ -57,12 +61,25 @@ const detailsBody = $('#details-body');
 init();
 
 async function init() {
+  if (tgApp) {
+    document.body.classList.add('in-telegram');
+    tgApp.ready();
+    tgApp.expand();
+  }
   readHash();
   $('#search').value = state.q;
   $('#search').addEventListener('input', (e) => {
     state.q = e.target.value.trim();
     render();
   });
+  // «/» — сразу в поиск, как на многих сайтах.
+  document.addEventListener('keydown', (e) => {
+    if (e.key === '/' && !e.ctrlKey && !e.metaKey && !/^(INPUT|TEXTAREA)$/.test(document.activeElement?.tagName || '') && !dialog.open) {
+      e.preventDefault();
+      $('#search').focus();
+    }
+  });
+  $('#random').addEventListener('click', openRandom);
   window.addEventListener('hashchange', () => {
     readHash();
     render();
@@ -87,6 +104,7 @@ async function init() {
   }
   render();
   syncModalFromHash();
+  if (tgApp) whoAmI();
 }
 
 function readHash() {
@@ -107,6 +125,7 @@ function writeHash() {
   if (state.status !== 'all') p.set('status', state.status);
   if (state.who !== 'all') p.set('who', state.who);
   if (state.sort !== 'newest') p.set('sort', state.sort);
+  if (state.q) p.set('q', state.q);
   if (state.itemId) p.set('item', String(state.itemId));
   const next = p.toString();
   if (next !== location.hash.slice(1)) history.replaceState(null, '', next ? `#${next}` : location.pathname);
@@ -121,7 +140,15 @@ function syncModalFromHash() {
   if (found) openDetails(found, { fromHash: true });
 }
 
-const normSearch = (s) => String(s || '').toLowerCase().replace(/ё/g, 'е');
+const people = () => [...new Set(state.items.map((i) => i.added_by).filter(Boolean))].sort();
+
+// Результат поиска считаем один раз на отрисовку: id → место по релевантности.
+let searchRank = null;
+function computeSearch() {
+  searchRank = null;
+  if (!state.q) return;
+  searchRank = new Map(searchList(state.items, state.q, { names: people() }).map((it, i) => [it.id, i]));
+}
 
 function hasUpcomingTicket(item) {
   const td = (item.meta || {}).ticket_date;
@@ -137,34 +164,32 @@ function matches(item, { skip } = {}) {
     }
   }
   if (skip !== 'status' && state.status !== 'all' && item.status !== state.status) return false;
-  if (skip !== 'who' && state.who !== 'all' && (item.added_by || '') !== state.who) return false;
-  if (state.q) {
-    const m = item.meta || {};
-    const hay = normSearch([
-      item.title, item.original_title, item.note, item.description,
-      m.author, m.venue, m.city, m.cuisine, m.site,
-      ...(Array.isArray(m.genres) ? m.genres : []),
-    ].filter(Boolean).join(' '));
-    const terms = normSearch(state.q).split(/\s+/).filter(Boolean);
-    if (!terms.every((t) => hay.includes(t))) return false;
-  }
+  if (skip !== 'who' && state.who === 'both' && wantersOf(item).length < 2) return false;
+  if (skip !== 'who' && state.who !== 'all' && state.who !== 'both' && (item.added_by || '') !== state.who) return false;
+  if (searchRank && !searchRank.has(item.id)) return false;
   return true;
 }
 
 function render() {
   writeHash();
+  computeSearch();
   renderTypeChips();
   renderSegmented('#status-filter', 'status',
     [['all', 'Все'], ...Object.entries(STATUSES).map(([k, v]) => [k, v.label])]);
 
-  const people = [...new Set(state.items.map((i) => i.added_by).filter(Boolean))].sort();
+  const names = people();
   const whoEl = $('#who-filter');
-  whoEl.hidden = people.length < 2;
-  renderSegmented('#who-filter', 'who', [['all', 'Оба'], ...people.map((p) => [p, p])]);
+  const anyBoth = state.items.some((i) => wantersOf(i).length > 1);
+  whoEl.hidden = names.length < 2 && !anyBoth;
+  renderSegmented('#who-filter', 'who', [
+    ['all', 'Все'], ...names.map((p) => [p, p]), ...(anyBoth || state.who === 'both' ? [['both', 'Оба хотим']] : []),
+  ]);
   renderSegmented('#sort-filter', 'sort', SORTS);
 
   const visible = state.items.filter((i) => matches(i));
-  if (state.sort === 'rating') {
+  if (searchRank && state.sort === 'newest') {
+    visible.sort((a, b) => searchRank.get(a.id) - searchRank.get(b.id));
+  } else if (state.sort === 'rating') {
     visible.sort((a, b) => (b.rating || 0) - (a.rating || 0) || ((b.meta?.tmdb_rating || 0) - (a.meta?.tmdb_rating || 0)));
   } else if (state.sort === 'year') {
     visible.sort((a, b) => (b.year || 0) - (a.year || 0));
@@ -174,8 +199,12 @@ function render() {
     visible.sort(byEventDate);
   }
 
+  // Посмотренное, прочитанное и купленное уезжает в конец списка (и затемняется в CSS).
+  const sorted = state.status === 'done' ? visible : [...visible.filter((i) => i.status !== 'done'), ...visible.filter((i) => i.status === 'done')];
   grid.classList.toggle('grid--video', state.type === 'video');
-  grid.replaceChildren(...visible.map(renderCard));
+  grid.classList.toggle('grid--only-done', state.status === 'done');
+  grid.replaceChildren(...sorted.map(renderCard));
+  $('#random').hidden = !visible.some((i) => i.status === 'want');
 
   if (!state.items.length) {
     summary.textContent = '';
@@ -415,6 +444,14 @@ function openDetails(item, { fromHash = false } = {}) {
   const sub = subtitle(item);
   if (sub) info.append(el('p', 'details__sub', sub));
   if (Array.isArray(m.genres) && m.genres.length) info.append(el('p', 'details__genres', m.genres.join(', ')));
+  const crew = [m.director ? `Реж. ${m.director}` : '', Array.isArray(m.cast) && m.cast.length ? m.cast.slice(0, 4).join(', ') : ''].filter(Boolean).join(' · ');
+  if (crew) info.append(el('p', 'details__genres', `🎭 ${crew}`));
+  const r = ratingsLine(item);
+  if (r) info.append(el('p', 'details__genres', `⭐ ${r}`));
+  const prog = progressLine(m);
+  if (prog && item.status === 'in_progress') info.append(el('p', 'details__genres', `📍 ${prog}`));
+  const wanters = wantersOf(item);
+  if (item.status === 'want' && wanters.length > 1) info.append(el('p', 'details__genres', `👍 Хотят: ${wanters.join(', ')}`));
   if (WATCH_TYPES.has(item.type)) {
     const w = m.watch;
     const line = w?.stream?.length ? w.stream.join(', ') : w?.rent?.length ? `аренда: ${w.rent.join(', ')}` : '';
@@ -462,11 +499,159 @@ function openDetails(item, { fromHash = false } = {}) {
   }
   if (buttons.childElementCount) foot.append(buttons);
   frag.append(foot);
+  if (tgApp) frag.append(editPanel(item));
 
   detailsBody.replaceChildren(frag);
   state.itemId = item.id;
   if (!fromHash) writeHash();
   if (!dialog.open) dialog.showModal();
+}
+
+// ---------- правка из Telegram (Mini App) ----------
+
+function ratingsLine(item) {
+  const r = item.meta?.ratings;
+  if (r && typeof r === 'object' && Object.keys(r).length) return Object.entries(r).map(([n, v]) => `${n} ${v}`).join(' · ');
+  return '';
+}
+
+function progressLine(m = {}) {
+  const p = m.progress;
+  if (!p) return '';
+  if (p.episode) return `${p.season || 1} сезон, ${p.episode} серия`;
+  if (p.page) return `стр. ${p.page}${m.pages ? ` из ${m.pages}` : ''}`;
+  if (p.percent != null) return `${p.percent}%`;
+  return '';
+}
+
+function statusText(type, status) {
+  if (status === 'done') return DONE_LABEL[type] || STATUSES.done.label;
+  if (status === 'in_progress') return PROGRESS_LABEL[type] || STATUSES.in_progress.label;
+  return STATUSES.want.label;
+}
+
+async function api(body) {
+  const res = await fetch('/api/edit', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json', 'X-Telegram-Init-Data': tgApp.initData },
+    body: JSON.stringify(body),
+  });
+  const data = await res.json().catch(() => ({}));
+  if (!res.ok || !data.ok) throw new Error(data.error || `Ошибка ${res.status}`);
+  return data;
+}
+
+async function whoAmI() {
+  try {
+    state.me = (await api({ action: 'whoami' })).name;
+    if (dialog.open && state.itemId) syncModalFromHash();
+  } catch (err) {
+    toast(err.message);
+  }
+}
+
+/** Отправить правку; кнопка выключена, пока идёт её запрос. */
+async function edit(item, action, value, btn) {
+  if (btn) btn.disabled = true;
+  try {
+    const data = await api({ id: item.id, action, value });
+    tgApp.HapticFeedback?.impactOccurred?.('light');
+    if (data.deleted) {
+      state.items = state.items.filter((i) => i.id !== item.id);
+      dialog.close();
+      render();
+      toast('Удалено');
+      return;
+    }
+    if (data.name) state.me = data.name;
+    state.items = state.items.map((i) => (i.id === item.id ? data.item : i));
+    render();
+    openDetails(data.item, { fromHash: true });
+  } catch (err) {
+    toast(err.message);
+    if (btn) btn.disabled = false;
+  }
+}
+
+function editPanel(item) {
+  const m = item.meta || {};
+  const box = el('section', 'edit');
+  box.append(el('p', 'edit__title', state.me ? `Правка · ${state.me}` : 'Правка'));
+
+  const statusRow = el('div', 'segmented edit__status');
+  for (const s of ['want', 'in_progress', 'done']) {
+    const b = el('button', '', statusText(item.type, s));
+    b.type = 'button';
+    b.setAttribute('aria-pressed', String(item.status === s));
+    b.addEventListener('click', () => { if (item.status !== s) edit(item, 'status', s, b); });
+    statusRow.append(b);
+  }
+  box.append(statusRow);
+
+  const mine = state.me ? m.ratings?.[state.me] : null;
+  const rateRow = el('div', 'edit__rating');
+  rateRow.append(el('span', 'edit__label', 'Моя оценка'));
+  for (let n = 1; n <= 10; n++) {
+    const b = el('button', 'edit__star', String(n));
+    b.type = 'button';
+    b.setAttribute('aria-pressed', String(mine === n));
+    b.addEventListener('click', () => edit(item, 'rate', mine === n ? null : n, b));
+    rateRow.append(b);
+  }
+  box.append(rateRow);
+
+  const actions = el('div', 'edit__actions');
+  if (item.status === 'want' && state.me && item.added_by && item.added_by !== state.me) {
+    const on = wantersOf(item).includes(state.me);
+    const b = el('button', on ? 'btn' : 'btn btn--ghost', on ? '✓ Тоже хочу' : '👍 Тоже хочу');
+    b.type = 'button';
+    b.addEventListener('click', () => edit(item, 'want', null, b));
+    actions.append(b);
+  }
+  if (item.status === 'in_progress' && (item.type === 'series' || item.type === 'anime')) {
+    const b = el('button', 'btn btn--ghost', '➕ Серия');
+    b.type = 'button';
+    b.addEventListener('click', () => edit(item, 'progress', { next: true }, b));
+    actions.append(b);
+  }
+  // Удаление в два тапа: подтверждение встаёт на место той же кнопки.
+  const del = el('button', 'btn btn--ghost edit__delete', '🗑 Удалить');
+  del.type = 'button';
+  del.addEventListener('click', () => {
+    if (del.dataset.confirm) return edit(item, 'delete', null, del);
+    del.dataset.confirm = '1';
+    del.textContent = '🗑 Да, удалить';
+  });
+  actions.append(del);
+  box.append(actions);
+
+  const note = document.createElement('textarea');
+  note.className = 'edit__note';
+  note.rows = 2;
+  note.maxLength = 500;
+  note.placeholder = 'Заметка';
+  note.value = item.note || '';
+  const save = el('button', 'btn btn--ghost', 'Сохранить заметку');
+  save.type = 'button';
+  save.addEventListener('click', () => edit(item, 'note', note.value, save));
+  box.append(note, save);
+  return box;
+}
+
+let toastTimer = null;
+function toast(text) {
+  const t = $('#toast');
+  t.textContent = text;
+  t.hidden = false;
+  clearTimeout(toastTimer);
+  toastTimer = setTimeout(() => { t.hidden = true; }, 2500);
+}
+
+/** Случайная запись из «Хочу» среди того, что сейчас на экране. */
+function openRandom() {
+  const pool = state.items.filter((i) => matches(i) && i.status === 'want');
+  if (!pool.length) return;
+  openDetails(pool[Math.floor(Math.random() * pool.length)]);
 }
 
 // ---------- helpers ----------

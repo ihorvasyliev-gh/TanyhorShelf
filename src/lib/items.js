@@ -1,5 +1,8 @@
 // Работа с таблицей items и оформление карточек для бота.
 import { esc, trimTo, button } from './telegram.js';
+import { searchList, wantersOf } from '../../public/lib/search.js';
+
+export { wantersOf };
 
 export const TYPES = {
   movie:    { one: 'Фильм',   icon: '🎬' },
@@ -89,6 +92,82 @@ export function statusLabel(type, status) {
 
 const COLS = ['type', 'title', 'original_title', 'year', 'description', 'poster_url', 'url', 'price', 'status', 'note', 'meta', 'source', 'added_by', 'added_by_tg'];
 
+// ---------- правки, общие для бота и сайта ----------
+
+/** Оценки по людям: { Игорь: 8, Таня: 6 }. Старая общая оценка без имени остаётся, пока никто не оценил. */
+export function ratingsOf(item) {
+  const m = parseMeta(item.meta);
+  return m.ratings && typeof m.ratings === 'object' ? m.ratings : {};
+}
+
+/** Оценка name (1–10 или null, чтобы стереть) → поля для updateItem; rating — среднее для сортировки. */
+export function ratingFields(item, name, value) {
+  const meta = parseMeta(item.meta);
+  const ratings = { ...ratingsOf(item) };
+  if (value == null) delete ratings[name];
+  else ratings[name] = Math.max(1, Math.min(10, Math.round(Number(value))));
+  const vals = Object.values(ratings).map(Number).filter((n) => n >= 1 && n <= 10);
+  if (Object.keys(ratings).length) meta.ratings = ratings;
+  else delete meta.ratings;
+  return {
+    rating: vals.length ? Math.round(vals.reduce((a, b) => a + b, 0) / vals.length) : null,
+    meta: JSON.stringify(meta),
+  };
+}
+
+/** Смена статуса: запоминаем, когда отметили «готово» (для недельной сводки). */
+export function statusFields(item, status) {
+  const meta = parseMeta(item.meta);
+  if (status === 'done' && item.status !== 'done') meta.done_at = new Date().toISOString();
+  if (status !== 'done') delete meta.done_at;
+  return { status, meta: JSON.stringify(meta) };
+}
+
+/** «Тоже хочу»: name добавляется в список желающих или убирается из него. */
+export function toggleWantFields(item, name) {
+  const meta = parseMeta(item.meta);
+  const wants = Array.isArray(meta.wants) ? meta.wants.slice() : [];
+  const i = wants.indexOf(name);
+  if (i >= 0) wants.splice(i, 1);
+  else wants.push(name);
+  if (wants.length) meta.wants = wants;
+  else delete meta.wants;
+  return { meta: JSON.stringify(meta) };
+}
+
+/** Прогресс: { season, episode } для сериалов, { page } или { percent } для книг; { next: true } — следующая серия. */
+export function progressFields(item, p) {
+  const meta = parseMeta(item.meta);
+  const old = meta.progress || {};
+  let progress;
+  if (p.next) progress = { season: old.season || 1, episode: (old.episode || 0) + 1 };
+  else if (p.season || p.episode) progress = { season: p.season || old.season || 1, episode: p.episode || 0 };
+  else if (p.page) progress = { page: p.page };
+  else if (p.percent != null) progress = { percent: p.percent };
+  if (progress) meta.progress = progress;
+  const fields = { meta: JSON.stringify(meta) };
+  if (progress && item.status === 'want') fields.status = 'in_progress';
+  return fields;
+}
+
+/** «2 сезон, 5 серия», «стр. 120», «45%». */
+export function progressText(m = {}) {
+  const p = m.progress;
+  if (!p) return '';
+  if (p.episode) return `${p.season || 1} сезон, ${p.episode} серия`;
+  if (p.page) return `стр. ${p.page}${m.pages ? ` из ${m.pages}` : ''}`;
+  if (p.percent != null) return `${p.percent}%`;
+  return '';
+}
+
+/** «Игорь 8 · Таня 6» или «8/10», если оценка ещё общая. */
+export function ratingText(item) {
+  const r = ratingsOf(item);
+  const names = Object.keys(r);
+  if (names.length) return names.map((n) => `${n} ${r[n]}`).join(' · ');
+  return item.rating ? `${item.rating}/10` : '';
+}
+
 /** Добавить запись. Возвращает { item, duplicate }. */
 export async function insertItem(db, data, user) {
   if (data.source) {
@@ -144,25 +223,22 @@ export async function listItems(db, { type = null, status = null, limit = 15, of
   return results;
 }
 
-/** Поиск по полке (регистронезависимый для кириллицы и ё/е, по всем ключевым полям). */
-export async function searchItems(db, query, limit = 15) {
-  const norm = (s) => String(s || '').toLowerCase().replace(/ё/g, 'е');
-  const terms = norm(query).split(/\s+/).filter(Boolean);
-  if (!terms.length) return [];
+/** Все записи полки, свежие первыми (для поиска и подбора: данных немного). */
+export async function allItems(db, limit = 3000) {
   const { results } = await db
-    .prepare('SELECT id, type, title, original_title, year, status, note, description, meta FROM items ORDER BY created_at DESC, id DESC LIMIT 2000')
+    .prepare('SELECT * FROM items ORDER BY created_at DESC, id DESC LIMIT ?')
+    .bind(limit)
     .all();
-  const scored = [];
-  for (const it of results) {
-    const m = parseMeta(it.meta);
-    const primary = norm(`${it.title || ''} ${it.original_title || ''} ${m.author || ''}`);
-    const hay = `${primary} ${norm([it.note, it.description, m.venue, m.city, m.cuisine, m.site, ...(Array.isArray(m.genres) ? m.genres : [])].filter(Boolean).join(' '))}`;
-    if (!terms.every((t) => hay.includes(t))) continue;
-    const inPrimary = terms.every((t) => primary.includes(t)) ? 0 : 1;
-    scored.push({ it, score: inPrimary });
-  }
-  scored.sort((a, b) => a.score - b.score);
-  return scored.slice(0, limit).map((x) => x.it);
+  return results;
+}
+
+/**
+ * Поиск по полке: окончания, опечатки, раскладка, транслит, актёры и жанры,
+ * фильтры словами («комедии хочу», «Таня книги», «90-е»). names — имена из ALLOWED_USERS.
+ */
+export async function searchItems(db, query, limit = 15, { names = [], titleOnly = false, parsed = null } = {}) {
+  const items = await allItems(db);
+  return searchList(items, query, { names, titleOnly, parsed }).slice(0, limit);
 }
 
 /** Сколько записей со статусом «Хочу» в каждой категории. */
@@ -324,12 +400,20 @@ export function cardText(item, siteUrl, { header } = {}) {
   if (m.runtime) details.push(`${m.runtime} мин`);
   if (m.pages) details.push(`${m.pages} стр.`);
   if (item.price) details.push(esc(item.price));
-  if (item.rating) details.push(`⭐ ${item.rating}/10`);
+  const stars = ratingText(item);
+  if (stars) details.push(`⭐ ${esc(stars)}`);
   if (m.tmdb_rating) details.push(`TMDB ${m.tmdb_rating}`);
   if (m.cuisine) details.push(esc(m.cuisine));
   if (m.place_rating) details.push(`★ ${esc(m.place_rating)}`);
   if (details.length) lines.push(details.join(' · '));
   if (Array.isArray(m.genres) && m.genres.length) lines.push(esc(m.genres.join(', ')));
+  const people = [m.director ? `реж. ${m.director}` : '', Array.isArray(m.cast) && m.cast.length ? m.cast.slice(0, 3).join(', ') : '']
+    .filter(Boolean).join(' · ');
+  if (people) lines.push(`🎭 ${esc(people)}`);
+  const progress = progressText(m);
+  if (progress && item.status === 'in_progress') lines.push(`📍 ${esc(progress)}`);
+  const wanters = wantersOf(item);
+  if (item.status === 'want' && wanters.length > 1) lines.push(`👍 Хотят: ${esc(wanters.join(', '))}`);
   const watchLine = watchText(m);
   if (watchLine) lines.push(`📺 ${esc(watchLine)}`);
 
@@ -355,8 +439,22 @@ export function cardText(item, siteUrl, { header } = {}) {
   return lines.join('\n');
 }
 
-/** Кнопки под карточкой. mode: 'main' | 'type' | 'confirm-delete' */
-export function cardKeyboard(item, mode = 'main', { randomType = null } = {}) {
+/** Кнопки оценки от 1 до 10 (после «посмотрели» и по кнопке «Оценить»). */
+export function ratingKeyboard(id) {
+  const row = (from) => Array.from({ length: 5 }, (_, i) => button(String(from + i), `rt:${id}:${from + i}`));
+  return { inline_keyboard: [row(1), row(6), [button('Пропустить', `rt:${id}:x`)]] };
+}
+
+/** Можно ли искать похожее через TMDB. */
+export function canSuggestSimilar(item) {
+  return /^tmdb:(movie|tv):\d+$/.test(item?.source || '');
+}
+
+/**
+ * Кнопки под карточкой. mode: 'main' | 'type' | 'confirm-delete'.
+ * viewer — имя того, в чьём личном чате карточка (для «Тоже хочу»), extraRows — дополнительные ряды.
+ */
+export function cardKeyboard(item, mode = 'main', { randomType = null, viewer = null, extraRows = [] } = {}) {
   const id = item.id;
   if (mode === 'type') {
     const rows = [];
@@ -388,8 +486,18 @@ export function cardKeyboard(item, mode = 'main', { randomType = null } = {}) {
   }
   if (canWatch(item)) extraRow.push(button('📺 Где смотреть', `wl:${id}`));
   if (extraRow.length) rows.push(extraRow);
+  const more = [];
+  if (item.status === 'done') more.push(button('⭐ Оценить', `ra:${id}`));
+  if (item.status === 'in_progress' && (item.type === 'series' || item.type === 'anime')) more.push(button('➕ Серия', `pg:${id}`));
+  if (canSuggestSimilar(item)) more.push(button('🎯 Похожее', `sm:${id}`));
+  if (viewer && item.status === 'want' && item.added_by && viewer !== item.added_by) {
+    const mine = wantersOf(item).includes(viewer);
+    more.push(button(mine ? '✓ Тоже хочу' : '👍 Тоже хочу', `tw:${id}`));
+  }
+  if (more.length) rows.push(more);
   if (item.type === 'video') rows.push([button('🔍 Распознать, что внутри', `rv:${id}`)]);
   if (!item.poster_url) rows.push([button('🖼 Найти картинку', `pi:${id}`)]);
   if (randomType) rows.push([button('🎲 Другой вариант', `rd:${randomType}:${id}`)]);
+  for (const r of extraRows) rows.push(r);
   return { inline_keyboard: rows };
 }

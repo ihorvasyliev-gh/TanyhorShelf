@@ -41,8 +41,9 @@ const SCHEMA = {
     },
     confidence: { type: 'number', description: 'From 0 to 1, for the first candidate' },
     visible_text: { type: 'string' },
+    is_list: { type: 'boolean', description: 'True if the image shows a list of several different titles (a top-10, a collection); then candidates are those titles' },
   },
-  required: ['candidates', 'confidence', 'visible_text'],
+  required: ['candidates', 'confidence', 'visible_text', 'is_list'],
   additionalProperties: false,
 };
 
@@ -51,8 +52,10 @@ const GUESS_FORMAT = `Reply with ONLY a JSON object, no prose:
   "original_title":"original or English title, or empty","year":release year or 0,"author":"book author or empty",
   "price":"for a product, the price as shown with currency, or empty","store":"for a product, shop domain like amazon.ie (Amazon is amazon.ie unless another Amazon domain is visible), or empty"}],
  "confidence":number from 0 to 1 for the first candidate,
- "visible_text":"short summary of the text visible in the image, or empty"}
+ "visible_text":"short summary of the text visible in the image, or empty",
+ "is_list":false}
 Put the most likely candidate first and add other plausible ones, up to 5 in total.
+If the image or message is a list of several DIFFERENT titles (a top-10, a collection, several posters), set "is_list" to true and put each listed title as its own candidate, in the order shown, up to 10.
 If the user names a type ("сериал", "фильм", "книга", "аниме"), every candidate must be of that type.
 Use type "event" for a live event (concert, theatre play, musical, stand-up, exhibition, festival): "title" is the performer or show name.
 Use type "place" for a restaurant, cafe, bar or other place to eat or drink: "title" is its name.
@@ -151,7 +154,7 @@ function normalize(result) {
     if (!c.title || seen.has(key)) return false;
     seen.add(key);
     return true;
-  }).slice(0, 5);
+  }).slice(0, result.is_list ? 10 : 5);
   const top = candidates[0] || { type: 'unknown', title: '', year: null, author: null };
   return {
     price: top.price || null,
@@ -164,6 +167,7 @@ function normalize(result) {
     candidates,
     confidence: Math.max(0, Math.min(1, Number(result.confidence) || 0)),
     visible_text: clean(result.visible_text),
+    is_list: Boolean(result.is_list) && candidates.length > 1,
   };
 }
 
@@ -553,4 +557,91 @@ export async function downloadImage(url) {
   } catch {
     return null;
   }
+}
+
+// ---------- подбор с полки под настроение ----------
+
+const PICK_SCHEMA = {
+  type: 'object',
+  properties: {
+    picks: {
+      type: 'array',
+      description: 'Up to 3 best entries from the list, best first',
+      items: {
+        type: 'object',
+        properties: {
+          id: { type: 'integer' },
+          why: { type: 'string', description: 'One short sentence in Russian: why it fits the request' },
+        },
+        required: ['id', 'why'],
+        additionalProperties: false,
+      },
+    },
+  },
+  required: ['picks'],
+  additionalProperties: false,
+};
+
+/**
+ * «что-то лёгкое на вечер вдвоём»: Claude выбирает до трёх записей из списка «Хочу».
+ * items — записи полки; отправляем только короткие строки (название, год, жанры, длительность, заметка).
+ */
+export async function pickFromShelf(env, request, items) {
+  if (!env.ANTHROPIC_API_KEY) return { error: 'no-ai' };
+  const lines = items.slice(0, 200).map((it) => {
+    let m = {};
+    try { m = typeof it.meta === 'string' ? JSON.parse(it.meta || '{}') : (it.meta || {}); } catch { m = {}; }
+    const bits = [
+      it.type, it.year, Array.isArray(m.genres) ? m.genres.slice(0, 3).join('/') : '',
+      m.runtime ? `${m.runtime} min` : '', m.seasons ? `${m.seasons} seasons` : '',
+      m.tmdb_rating ? `TMDB ${m.tmdb_rating}` : '', it.added_by ? `added by ${it.added_by}` : '',
+      Array.isArray(m.wants) && m.wants.length ? `also wanted by ${m.wants.join(', ')}` : '',
+      it.note ? `note: ${String(it.note).slice(0, 80)}` : '',
+      it.description ? `about: ${String(it.description).slice(0, 120)}` : '',
+    ].filter(Boolean).join('; ');
+    return `#${it.id} ${it.title}${it.original_title ? ` (${it.original_title})` : ''} — ${bits}`;
+  });
+  const prompt = `Two people share a list of things they want to watch, read, play or do. One of them asks (in Russian):
+"${String(request).slice(0, 300)}"
+Pick up to 3 entries from their list that fit the request best. Use only ids from the list.
+The list:
+${lines.join('\n')}`;
+  try {
+    const client = claudeClient(env);
+    const msg = await client.beta.messages.create(claudeParams(env, claudeModels(env).search, [{ type: 'text', text: prompt }], {
+      output_config: { format: { type: 'json_schema', schema: PICK_SCHEMA }, effort: 'low' },
+    }));
+    if (msg.stop_reason === 'refusal') return { error: 'failed' };
+    const raw = parseVisionJson(claudeText(msg));
+    const known = new Set(items.map((it) => Number(it.id)));
+    const picks = (Array.isArray(raw?.picks) ? raw.picks : [])
+      .map((p) => ({ id: Number(p.id), why: String(p.why || '').slice(0, 200) }))
+      .filter((p) => known.has(p.id))
+      .slice(0, 3);
+    return { picks };
+  } catch (err) {
+    console.log(`shelf pick failed: ${err && err.status || ''} ${err && err.message || err}`);
+    return { error: 'failed' };
+  }
+}
+
+// ---------- голосовые ----------
+
+/** Голосовое сообщение (OGG/Opus из Telegram) → текст через Whisper в Workers AI (бесплатный лимит). */
+export async function transcribeVoice(env, bytes) {
+  if (!env.AI) return { error: 'no-ai' };
+  const models = env.WHISPER_MODEL ? [env.WHISPER_MODEL] : ['@cf/openai/whisper-large-v3-turbo', '@cf/openai/whisper'];
+  for (const model of models) {
+    try {
+      const input = /large-v3-turbo/.test(model)
+        ? { audio: toBase64(bytes), task: 'transcribe', vad_filter: true }
+        : { audio: [...bytes] };
+      const out = await env.AI.run(model, input);
+      const text = String(out?.text || out?.transcription_info?.text || '').replace(/\s+/g, ' ').trim();
+      if (text) return { text };
+    } catch (err) {
+      console.log(`whisper ${model} failed: ${err && err.message || err}`);
+    }
+  }
+  return { error: 'failed' };
 }

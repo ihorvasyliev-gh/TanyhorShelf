@@ -273,3 +273,50 @@ button.btn { border: 0; font: inherit; font-weight: 600; cursor: pointer; }
 @media (prefers-reduced-motion: reduce) {
   * { transition: none !important; }
 }
+
+/* ---------- просмотренное — в конце и приглушено ---------- */
+
+.card[data-status="done"] { opacity: .5; }
+.card[data-status="done"]:hover, .card[data-status="done"]:focus-visible { opacity: .9; }
+.grid--only-done .card[data-status="done"] { opacity: 1; }
+
+/* ---------- строка над сеткой ---------- */
+
+.summary-row { display: flex; align-items: center; justify-content: space-between; gap: 12px; margin: 0 0 12px; }
+.summary-row .summary { margin: 0; }
+.btn--small { padding: 5px 12px; font-size: 13px; }
+.btn[hidden] { display: none; }
+button.btn:disabled { opacity: .5; cursor: progress; }
+
+/* ---------- правка из Telegram ---------- */
+
+.edit {
+  margin-top: 18px; padding-top: 16px; border-top: 1px solid var(--line);
+  display: grid; gap: 12px;
+}
+.edit__title { margin: 0; font-weight: 650; color: var(--muted); font-size: 13px; text-transform: uppercase; letter-spacing: .04em; }
+.edit__status { justify-self: start; flex-wrap: wrap; }
+.edit__status button:disabled { opacity: .5; }
+.edit__rating { display: flex; flex-wrap: wrap; align-items: center; gap: 6px; }
+.edit__label { color: var(--muted); font-size: 13px; margin-right: 4px; }
+.edit__star {
+  min-width: 34px; padding: 6px 0; border-radius: 8px; cursor: pointer;
+  border: 1px solid var(--line); background: var(--surface); font-variant-numeric: tabular-nums;
+}
+.edit__star[aria-pressed="true"] { background: var(--accent); color: var(--accent-ink); border-color: var(--accent); }
+.edit__actions { display: flex; flex-wrap: wrap; gap: 8px; }
+.edit__delete[data-confirm] { background: #c0392b; color: #fff; }
+.edit__note {
+  width: 100%; resize: vertical; padding: 10px 12px; border-radius: 10px;
+  border: 1px solid var(--line); background: var(--surface); color: var(--text); font: inherit;
+}
+
+/* В Telegram кнопка «Добавить через бота» не нужна: мы уже в боте. */
+.in-telegram .bot-link { display: none; }
+
+.toast {
+  position: fixed; left: 50%; bottom: 24px; transform: translateX(-50%); z-index: 50;
+  padding: 10px 16px; border-radius: 999px; background: var(--text); color: var(--bg);
+  font-size: 14px; box-shadow: 0 6px 24px rgba(0, 0, 0, .25);
+}
+.toast[hidden] { display: none; }
