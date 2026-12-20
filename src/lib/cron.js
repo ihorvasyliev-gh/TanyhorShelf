@@ -2,40 +2,18 @@
 // «вышел в прокат», недельная сводка и автонастройка бота после деплоя.
 // Запускается из GitHub Actions раз в час (GET /cron) и заодно при сообщениях боту,
 // если давно не запускалась. Повторный запуск безопасен: каждое напоминание уходит один раз.
-import { tg, allowedUsers, esc } from './telegram.js';
+import { allowedUsers, esc } from './telegram.js';
 import { kvGet, kvSet } from './kv.js';
 import { autoSetup } from './setup.js';
 import { tmdbDetails } from './sources.js';
-import { parseMeta, updateItem, shortLine, ticketLine, formatDate } from './items.js';
+import { parseMeta, updateItem, ticketLine } from './items.js';
 import { sendCard } from './bot.js';
+import { dublinParts, dublinToUtc, addDays } from './dates.js';
+import { weeklyDigest } from './digest.js';
 
-const TZ = 'Europe/Dublin';
+export { dublinParts, dublinToUtc };
+
 const HOUR = 3600_000;
-
-/** Дата и время по Дублину: { date: '2026-12-19', hour: 20, weekday: 'Sat' }. */
-export function dublinParts(now = new Date()) {
-  const f = new Intl.DateTimeFormat('en-GB', {
-    timeZone: TZ, year: 'numeric', month: '2-digit', day: '2-digit', hour: '2-digit', minute: '2-digit', weekday: 'short', hourCycle: 'h23',
-  });
-  const p = Object.fromEntries(f.formatToParts(now).map((x) => [x.type, x.value]));
-  return { date: `${p.year}-${p.month}-${p.day}`, hour: Number(p.hour), minute: Number(p.minute), weekday: p.weekday };
-}
-
-/** Местное время в Дублине → момент в UTC (учитывает летнее время). */
-export function dublinToUtc(date, time = '00:00') {
-  const [y, mo, d] = date.split('-').map(Number);
-  const [h, mi] = time.split(':').map(Number);
-  const guess = Date.UTC(y, mo - 1, d, h, mi);
-  const p = dublinParts(new Date(guess));
-  const [gy, gmo, gd] = p.date.split('-').map(Number);
-  const shown = Date.UTC(gy, gmo - 1, gd, p.hour, p.minute);
-  return new Date(guess - (shown - guess));
-}
-
-function addDays(date, n) {
-  const [y, m, d] = date.split('-').map(Number);
-  return new Date(Date.UTC(y, m - 1, d + n)).toISOString().slice(0, 10);
-}
 
 function makeCtx(env, siteUrl) {
   return { env, db: env.DB, siteUrl, users: allowedUsers(env), later: [] };
@@ -131,51 +109,6 @@ export async function tmdbChecks(ctx, now = new Date(), limit = 6) {
     }
   }
   return { checked, notified };
-}
-
-// ---------- недельная сводка ----------
-
-function isoWeek(date) {
-  const d = new Date(`${date}T12:00:00Z`);
-  const day = (d.getUTCDay() + 6) % 7;
-  d.setUTCDate(d.getUTCDate() - day + 3);
-  const firstThursday = new Date(Date.UTC(d.getUTCFullYear(), 0, 4));
-  const week = 1 + Math.round(((d - firstThursday) / 86400000 - 3 + ((firstThursday.getUTCDay() + 6) % 7)) / 7);
-  return `${d.getUTCFullYear()}-W${String(week).padStart(2, '0')}`;
-}
-
-/** Воскресенье вечером: что добавили и посмотрели за неделю, ближайшие билеты и что давно лежит. */
-export async function weeklyDigest(ctx, now = new Date()) {
-  if (/^(off|no|false|0)$/i.test(String(ctx.env.DIGEST || '').trim())) return false;
-  const p = dublinParts(now);
-  if (p.weekday !== 'Sun' || p.hour < 18) return false;
-  const week = isoWeek(p.date);
-  if (await kvGet(ctx.db, 'digest_week') === week) return false;
-  await kvSet(ctx.db, 'digest_week', week);
-
-  const since = new Date(now - 7 * 24 * HOUR).toISOString();
-  const added = (await ctx.db.prepare('SELECT * FROM items WHERE created_at >= ? ORDER BY created_at').bind(since).all()).results;
-  const done = (await ctx.db.prepare("SELECT * FROM items WHERE json_extract(meta, '$.done_at') >= ? ORDER BY json_extract(meta, '$.done_at')").bind(since).all()).results;
-  const soon = (await ctx.db.prepare(
-    "SELECT * FROM items WHERE json_extract(meta, '$.ticket_date') BETWEEN ? AND ? ORDER BY json_extract(meta, '$.ticket_date'), json_extract(meta, '$.ticket_time')",
-  ).bind(p.date, addDays(p.date, 7)).all()).results;
-  const old = await ctx.db.prepare("SELECT * FROM items WHERE status = 'want' AND created_at < ? ORDER BY created_at ASC LIMIT 1")
-    .bind(new Date(now - 30 * 24 * HOUR).toISOString()).first();
-  if (!added.length && !done.length && !soon.length) return false;
-
-  const list = (items) => items.slice(0, 8).map((it) => `• ${esc(shortLine(it))}${it.added_by ? ` — ${esc(it.added_by)}` : ''}  /i_${it.id}`);
-  const lines = ['<b>📚 Неделя на полке</b>'];
-  if (added.length) lines.push('', `<b>Добавили (${added.length})</b>`, ...list(added));
-  if (done.length) lines.push('', `<b>Посмотрели, прочитали, купили (${done.length})</b>`, ...list(done));
-  if (soon.length) {
-    lines.push('', '<b>Билеты на неделю</b>', ...soon.map((it) => `• ${esc(formatDate(parseMeta(it.meta).ticket_date, false))} — ${esc(it.title)}  /i_${it.id}`));
-  }
-  if (old) lines.push('', `Давно лежит: ${esc(shortLine(old))}  /i_${old.id}`);
-  if (ctx.siteUrl) lines.push('', `<a href="${esc(ctx.siteUrl)}">Вся полка</a>`);
-  await toAll(ctx, (id) => tg(ctx.env, 'sendMessage', {
-    chat_id: id, text: lines.join('\n'), parse_mode: 'HTML', link_preview_options: { is_disabled: true },
-  }));
-  return true;
 }
 
 // ---------- запуск ----------

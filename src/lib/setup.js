@@ -5,7 +5,7 @@ import { tg, webhookSecret, allowedUsers } from './telegram.js';
 import { kvGet, kvSet } from './kv.js';
 
 // Меняйте, когда добавляете команды или новые типы апдейтов: бот перенастроится сам.
-export const SETUP_VERSION = '2026-12-19.2';
+export const SETUP_VERSION = '2026-12-20.1';
 
 // Постоянная кнопка «📋 Меню» под полем ввода (в личке с ботом). Меняйте версию, чтобы разослать заново.
 export const MENU_KB_VERSION = '1';
@@ -40,6 +40,7 @@ export const COMMANDS = [
   { command: 'find', description: '🔎 Поиск по полке (/find дюна, /find Таня книги)' },
   { command: 'suggest', description: '🎯 Что нам может понравиться' },
   { command: 'tickets', description: '🎫 Наши билеты' },
+  { command: 'digest', description: '📚 Сводка за неделю' },
   { command: 'list', description: 'Последние записи (можно: /list видео)' },
   { command: 'pictures', description: '🖼 Найти картинки, где их нет' },
   { command: 'help', description: 'Как пользоваться' },
@@ -56,6 +57,8 @@ export function isMainHost(env, origin) {
 export async function runSetup(env, origin, { dropPending = false } = {}) {
   const me = await tg(env, 'getMe', {});
   if (!me.ok) return { ok: false, error: 'Telegram не принял токен бота.', details: me.description };
+  // Имя бота нужно для ссылок t.me/<бот>?start=i_12 в недельной сводке.
+  if (env.DB && me.result?.username) await kvSet(env.DB, 'bot_username', me.result.username).catch(() => {});
 
   const site = (env.SITE_URL || origin).replace(/\/$/, '');
   const hook = await tg(env, 'setWebhook', {

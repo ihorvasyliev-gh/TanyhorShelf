@@ -23,6 +23,7 @@ import {
 } from './intent.js';
 import { parseTicketDate, looksLikeDate } from './dates.js';
 import { MENU_REPLY_KEYBOARD } from './setup.js';
+import { sendDigest } from './digest.js';
 import { ensurePicture, findPictureOnline, pictureFromPhoto, deleteImages } from './pictures.js';
 
 const URL_RE = /https?:\/\/[^\s<>"]+/i;
@@ -128,7 +129,7 @@ const HELP = [
   '  <i>= Новое название</i> или <i>год 2019</i> — исправить запись.',
   '• Нажали «Есть билеты» у события? Я спрошу дату и время и напомню накануне и за 3 часа.',
   '• Идёте в кино: <i>Мстители: Доктор Дум в Arc Cinema</i> или <i>в кино на Дюну</i>. Найду фильм и спрошу сеанс.',
-  '• Сообщу, когда у сериала выйдет новый сезон, а фильм появится на стриминге. По воскресеньям — сводка за неделю.',
+  '• Сообщу, когда у сериала выйдет новый сезон, а фильм появится на стриминге. По воскресеньям — сводка за неделю, а /digest пришлёт её прямо сейчас.',
   '',
   '• Картинки бот ищет сам. Если не нашёл: «🖼 Найти картинку» или ответьте на карточку своей фотографией. /pictures — для всех без картинки.',
   '',
@@ -200,6 +201,12 @@ async function onMessage(msg, ctx) {
   // Голосовое: расшифровываем и дальше работаем как с текстом.
   if ((msg.voice || msg.audio) && !text) return onVoice(ctx, msg, user);
 
+  // Ссылка t.me/<бот>?start=i_12 (названия в недельной сводке) открывает карточку.
+  const startItem = text.match(/^\/start(?:@\w+)?\s+i_(\d+)$/i);
+  if (startItem) {
+    const item = await getItem(ctx.db, Number(startItem[1]));
+    return item ? sendCard(ctx, chatId, item) : say(ctx, chatId, 'Такой записи уже нет.');
+  }
   if (/^\/start\b/i.test(text) && msg.chat.type === 'private') {
     await say(ctx, chatId, 'Кнопка «📋 Меню» всегда под полем ввода.', { reply_markup: MENU_REPLY_KEYBOARD });
     return sendMenu(ctx, chatId);
@@ -207,6 +214,9 @@ async function onMessage(msg, ctx) {
   if (/^\/(start|menu)\b/i.test(text) || /^(?:📋\s*)?(меню|menu)$/iu.test(text)) return sendMenu(ctx, chatId);
   if (/^\/help\b/i.test(text) || /^(помощь|help)$/i.test(text)) return say(ctx, chatId, HELP, { reply_markup: { inline_keyboard: [[button('📋 Меню', 'mn:home')]] } });
   if (/^\/tickets\b/i.test(text) || /^билеты$/i.test(text)) return sendTickets(ctx, chatId);
+  if (/^\/digest\b/i.test(text) || /^сводка$/i.test(text)) {
+    return await sendDigest(ctx, chatId) || say(ctx, chatId, 'За последнюю неделю на полке ничего не менялось и билетов нет.');
+  }
   if (/^\/pictures\b/i.test(text) || /^картинки$/i.test(text)) return backfillPictures(ctx, chatId);
   if (/^\/id\b/i.test(text)) return say(ctx, chatId, `Ваш Telegram ID: <code>${user.id}</code>`);
   if (/^\/suggest\b/i.test(text) || /^(что нам понравится|что может понравиться|посоветуй новое|что-нибудь новое)\??$/i.test(text)) {

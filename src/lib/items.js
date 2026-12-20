@@ -328,7 +328,7 @@ export function parseMeta(raw) {
   try { return JSON.parse(raw) || {}; } catch { return {}; }
 }
 
-function plural(n, [one, few, many]) {
+export function plural(n, [one, few, many]) {
   const a = Math.abs(n) % 100;
   const b = a % 10;
   if (a > 10 && a < 20) return many;
