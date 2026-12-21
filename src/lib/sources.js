@@ -2,6 +2,7 @@
 // и метатеги страницы (ссылки на покупки и всё остальное).
 
 const TMDB_IMG = 'https://image.tmdb.org/t/p/w500';
+const TMDB_THUMB = 'https://image.tmdb.org/t/p/w154'; // маленький постер для списка вариантов в приложении
 const ANIMATION_GENRE = 16;
 
 // ---------- TMDB ----------
@@ -57,6 +58,7 @@ export async function searchTmdb(env, query, media = null, limit = 5, year = nul
       return {
         kind: 'tmdb', media: r.media_type, id: r.id, type, title, year,
         original_title: original && original !== title ? original : null,
+        ...(r.poster_path ? { thumb: TMDB_THUMB + r.poster_path } : {}),
         popularity: Math.round((Number(r.popularity) || 0) * 10) / 10,
       };
     });
@@ -211,6 +213,8 @@ export async function searchBooks(env, query, limit = 5) {
     // Лучшее издание: с обложкой и описанием, на русском — плюс.
     const score = (info.imageLinks ? 2 : 0) + (info.description ? 1 : 0) + (info.language === 'ru' ? 1 : 0);
     const entry = { kind: 'book', id: v.id, type: 'book', title, year: yearOf(info.publishedDate), author, score };
+    const thumb = httpsImage(info.imageLinks?.smallThumbnail || info.imageLinks?.thumbnail);
+    if (thumb) entry.thumb = thumb;
     const prev = groups.get(key);
     if (!prev) groups.set(key, entry);
     else if (score > prev.score) groups.set(key, { ...entry, year: prev.year && entry.year ? Math.min(prev.year, entry.year) : entry.year || prev.year });
@@ -257,7 +261,7 @@ export async function searchSteam(env, query, limit = 5) {
   // Саундтреки, артбуки и DLC Steam тоже отдаёт как app.
   const extra = /\b(soundtrack|ost|artbook|art book|dlc|season pass|expansion pack)\b/i;
   return list.filter((i) => i.type === 'app' && i.id && !extra.test(i.name)).slice(0, limit).map((i) => ({
-    kind: 'steam', id: i.id, type: 'game', title: i.name, year: null,
+    kind: 'steam', id: i.id, type: 'game', title: i.name, year: null, ...(i.tiny_image ? { thumb: i.tiny_image } : {}),
   }));
 }
 

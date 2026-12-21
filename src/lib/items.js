@@ -1,6 +1,8 @@
 // Работа с таблицей items и оформление карточек для бота.
 import { esc, trimTo, button } from './telegram.js';
 import { searchList, wantersOf } from '../../public/lib/search.js';
+import { facts, whenText, shortDate, today, cleanDescription } from '../../public/lib/catalog.js';
+import { googleCalendarUrl } from '../../public/lib/calendar.js';
 
 export { wantersOf };
 
@@ -40,34 +42,6 @@ export function eventLine(meta, { withYear = true } = {}) {
   const time = meta.time ? `, ${meta.time}` : '';
   const where = [meta.venue, meta.city].filter(Boolean).join(', ');
   return [when ? `${when}${time}` : '', where].filter(Boolean).join(' · ');
-}
-
-/** Ссылка «добавить в Google Календарь» для билетов (время местное, Дублин). */
-export function calendarUrl(item, m) {
-  if (!m.ticket_date) return null;
-  const d = m.ticket_date.replace(/-/g, '');
-  let dates;
-  if (m.ticket_time) {
-    const [h, min] = m.ticket_time.split(':').map(Number);
-    const minutes = m.runtime ? Number(m.runtime) + 20 : 120; // в кино ещё реклама перед фильмом
-    const end = new Date(Date.UTC(+d.slice(0, 4), +d.slice(4, 6) - 1, +d.slice(6, 8), h, min + minutes));
-    const pad = (n) => String(n).padStart(2, '0');
-    const endStr = `${end.getUTCFullYear()}${pad(end.getUTCMonth() + 1)}${pad(end.getUTCDate())}T${pad(end.getUTCHours())}${pad(end.getUTCMinutes())}00`;
-    dates = `${d}T${pad(h)}${pad(min)}00/${endStr}`;
-  } else {
-    const next = new Date(Date.UTC(+d.slice(0, 4), +d.slice(4, 6) - 1, +d.slice(6, 8) + 1));
-    dates = `${d}/${next.toISOString().slice(0, 10).replace(/-/g, '')}`;
-  }
-  const q = new URLSearchParams({
-    action: 'TEMPLATE', text: calendarTitle(item), dates, ctz: 'Europe/Dublin',
-    location: [m.venue, m.city].filter(Boolean).join(', '),
-    details: [item.url ? `${item.type === 'event' ? 'Билеты' : 'Ссылка'}: ${item.url}` : '', item.description || ''].filter(Boolean).join('\n\n').slice(0, 900),
-  });
-  return `https://calendar.google.com/calendar/render?${q}`;
-}
-
-export function calendarTitle(item) {
-  return ['movie', 'anime'].includes(item.type) ? `Кино: ${item.title}` : item.title;
 }
 
 /** Можно ли отметить билеты: события и новые фильмы в прокате. */
@@ -150,6 +124,26 @@ export function progressFields(item, p) {
   return fields;
 }
 
+/** Билет: { date, time, venue } или null, чтобы убрать. venue: undefined — не менять. */
+export function ticketFields(item, t) {
+  const meta = parseMeta(item.meta);
+  const isEvent = item.type === 'event';
+  if (t) {
+    meta.ticket_date = t.date;
+    meta.ticket_time = t.time || null;
+    if (t.venue) meta.venue = t.venue;
+    else if (t.venue === '') delete meta.venue;
+  } else {
+    delete meta.ticket_date;
+    delete meta.ticket_time;
+  }
+  const fields = { meta: JSON.stringify(meta) };
+  // У события «Есть билеты» — это и есть статус «в процессе».
+  if (isEvent && t && item.status === 'want') fields.status = 'in_progress';
+  if (isEvent && !t && item.status === 'in_progress') fields.status = 'want';
+  return fields;
+}
+
 /** «2 сезон, 5 серия», «стр. 120», «45%». */
 export function progressText(m = {}) {
   const p = m.progress;
@@ -213,12 +207,47 @@ export function deleteItem(db, id) {
   return db.prepare('DELETE FROM items WHERE id = ?').bind(id).run();
 }
 
+/**
+ * Удалить так, чтобы можно было вернуть: копия записи два дня лежит в pending.
+ * Возвращает номер для restoreItem. Сохранённые картинки убирает cleanImages, когда копии уже нет.
+ */
+export async function removeItem(db, item, chatId = 0) {
+  const undo = await savePending(db, chatId, { undo: { ...item, meta: item.meta && typeof item.meta === 'object' ? JSON.stringify(item.meta) : item.meta } });
+  await deleteItem(db, item.id);
+  return undo;
+}
+
+const ALL_COLS = ['id', ...COLS, 'rating', 'created_at', 'updated_at'];
+
+/** Вернуть удалённое на то же место. null — если уже нельзя (прошло два дня или такое добавили заново). */
+export async function restoreItem(db, undoId) {
+  const old = (await loadPending(db, undoId))?.undo;
+  if (!old) return null;
+  const item = await db
+    .prepare(`INSERT INTO items (${ALL_COLS.join(', ')}) VALUES (${ALL_COLS.map(() => '?').join(', ')}) ON CONFLICT DO NOTHING RETURNING *`)
+    .bind(...ALL_COLS.map((c) => old[c] ?? null))
+    .first();
+  await deletePending(db, undoId);
+  return item;
+}
+
+/** Картинки записей, которых нет ни на полке, ни среди тех, что ещё можно вернуть. */
+export function cleanImages(db) {
+  return db.prepare(
+    `DELETE FROM images WHERE item_id IS NOT NULL
+     AND NOT EXISTS (SELECT 1 FROM items WHERE items.id = images.item_id)
+     AND NOT EXISTS (SELECT 1 FROM pending WHERE payload LIKE '{"undo":%' AND json_extract(payload, '$.undo.id') = images.item_id
+       AND created_at > strftime('%Y-%m-%dT%H:%M:%SZ','now','-2 days'))`,
+  ).run();
+}
+
+/** Страница списка: свежие сверху, а всё посмотренное, прочитанное и купленное — в конце. */
 export async function listItems(db, { type = null, status = null, limit = 15, offset = 0 } = {}) {
   const where = [];
   const args = [];
   if (type) { where.push('type = ?'); args.push(type); }
   if (status) { where.push('status = ?'); args.push(status); }
-  const sql = `SELECT id, type, title, year, status, meta FROM items ${where.length ? `WHERE ${where.join(' AND ')}` : ''} ORDER BY created_at DESC, id DESC LIMIT ? OFFSET ?`;
+  const sql = `SELECT id, type, title, year, status, meta FROM items ${where.length ? `WHERE ${where.join(' AND ')}` : ''} ORDER BY status = 'done', created_at DESC, id DESC LIMIT ? OFFSET ?`;
   const { results } = await db.prepare(sql).bind(...args, limit, offset).all();
   return results;
 }
@@ -239,6 +268,23 @@ export async function allItems(db, limit = 3000) {
 export async function searchItems(db, query, limit = 15, { names = [], titleOnly = false, parsed = null } = {}) {
   const items = await allItems(db);
   return searchList(items, query, { names, titleOnly, parsed }).slice(0, limit);
+}
+
+/** Что есть на полке по категориям: { movie: { total, open } }, open — ещё не посмотрено и не куплено. */
+export async function typeCounts(db) {
+  const { results } = await db
+    .prepare("SELECT type, COUNT(*) AS total, SUM(status <> 'done') AS open FROM items GROUP BY type")
+    .all();
+  return Object.fromEntries(results.map((r) => [r.type, { total: Number(r.total) || 0, open: Number(r.open) || 0 }]));
+}
+
+/** Что смотрим, читаем и играем прямо сейчас. */
+export async function currentItems(db, limit = 3) {
+  const { results } = await db
+    .prepare("SELECT * FROM items WHERE status = 'in_progress' AND type <> 'event' ORDER BY updated_at DESC, id DESC LIMIT ?")
+    .bind(limit)
+    .all();
+  return results;
 }
 
 /** Сколько записей со статусом «Хочу» в каждой категории. */
@@ -328,7 +374,7 @@ export function parseMeta(raw) {
   try { return JSON.parse(raw) || {}; } catch { return {}; }
 }
 
-function plural(n, [one, few, many]) {
+export function plural(n, [one, few, many]) {
   const a = Math.abs(n) % 100;
   const b = a % 10;
   if (a > 10 && a < 20) return many;
@@ -375,74 +421,82 @@ export function watchUrl(item, m = {}) {
   return q ? `https://www.justwatch.com/ie/search?q=${encodeURIComponent(q)}` : null;
 }
 
-/** Текст карточки в HTML-разметке Telegram. */
-export function cardText(item, siteUrl, { header } = {}) {
+const LINK_NAME = { purchase: 'магазин', event: 'билеты', place: 'сайт', game: 'магазин', video: 'видео' };
+
+/** «✅ Посмотрено · ⭐ Игорь 8 · Таня 6», «▶️ Смотрим · 2 сезон, 5 серия», «👍 Хотят: Игорь, Таня». */
+function stateLine(item, m) {
+  const label = statusLabel(item.type, item.status);
+  const wanters = wantersOf(item);
+  const parts = [];
+  if (item.status === 'done') parts.push(`✅ ${label}`);
+  else if (item.status === 'want') parts.push(wanters.length > 1 ? `👍 Хотят: ${wanters.join(', ')}` : '');
+  // У события с датой «Есть билеты» уже сказано строкой про билет.
+  else if (item.type !== 'event') parts.push(`▶️ ${label}`, progressText(m));
+  else if (!m.ticket_date) parts.push(`🎫 ${label}`);
+  const stars = ratingText(item);
+  if (stars) parts.push(`⭐ ${stars}`);
+  return parts.filter(Boolean).join(' · ');
+}
+
+const upFirst = (s) => (s ? s[0].toUpperCase() + s.slice(1) : s);
+
+/** Текст карточки в HTML-разметке Telegram. Ссылки «где смотреть», «в календарь» и «открыть» — кнопками под ней. */
+export function cardText(item, { header, maxDescription = 700 } = {}) {
   const t = TYPES[item.type] || TYPES.other;
   const m = parseMeta(item.meta);
-  const lines = [];
-  if (header) lines.push(header, '');
   const isEvent = item.type === 'event';
-  lines.push(`<b>${esc(item.title)}</b>${item.year && !isEvent ? ` (${item.year})` : ''}`);
+  const lines = header ? [header, ''] : [];
+
+  lines.push(`<b>${esc(item.title)}</b>`);
   if (item.original_title) lines.push(`<i>${esc(item.original_title)}</i>`);
-  lines.push(`${t.icon} ${t.one} · ${statusLabel(item.type, item.status)}`);
-  if (isEvent && eventLine(m)) lines.push(`📅 ${esc(eventLine(m))}`);
-  if (isEvent && m.ticket_date) lines.push(`🎫 Билеты на ${esc(ticketLine(m))}`);
-  if (!isEvent && m.ticket_date) lines.push(`🎫 Сеанс: ${esc([ticketLine(m), m.venue].filter(Boolean).join(' · '))}`);
+  const about = isEvent ? [t.one, eventLine(m)] : facts({ ...item, meta: m });
+  lines.push(`${t.icon} ${esc(about.filter(Boolean).join(' · '))}`);
   if (item.type === 'place') {
     const where = [m.address, m.city].filter(Boolean).join(', ');
     if (where) lines.push(`📍 ${esc(where)}`);
   }
-
-  const details = [];
-  if (m.author) details.push(esc(m.author));
-  if (m.seasons) details.push(`${m.seasons} ${plural(m.seasons, ['сезон', 'сезона', 'сезонов'])}`);
-  if (m.episodes) details.push(`${m.episodes} ${plural(m.episodes, ['серия', 'серии', 'серий'])}`);
-  if (m.runtime) details.push(`${m.runtime} мин`);
-  if (m.pages) details.push(`${m.pages} стр.`);
-  if (item.price) details.push(esc(item.price));
-  const stars = ratingText(item);
-  if (stars) details.push(`⭐ ${esc(stars)}`);
-  if (m.tmdb_rating) details.push(`TMDB ${m.tmdb_rating}`);
-  if (m.cuisine) details.push(esc(m.cuisine));
-  if (m.place_rating) details.push(`★ ${esc(m.place_rating)}`);
-  if (details.length) lines.push(details.join(' · '));
-  if (Array.isArray(m.genres) && m.genres.length) lines.push(esc(m.genres.join(', ')));
-  const people = [m.director ? `реж. ${m.director}` : '', Array.isArray(m.cast) && m.cast.length ? m.cast.slice(0, 3).join(', ') : '']
-    .filter(Boolean).join(' · ');
+  const taste = [
+    Array.isArray(m.genres) ? m.genres.join(', ') : '', m.cuisine,
+    m.tmdb_rating ? `TMDB ${m.tmdb_rating}` : '', m.place_rating ? `★ ${m.place_rating}` : '',
+  ].filter(Boolean).join(' · ');
+  if (taste) lines.push(esc(taste));
+  const people = [m.director ? `реж. ${m.director}` : '', Array.isArray(m.cast) ? m.cast.slice(0, 3).join(', ') : ''].filter(Boolean).join(' · ');
   if (people) lines.push(`🎭 ${esc(people)}`);
-  const progress = progressText(m);
-  if (progress && item.status === 'in_progress') lines.push(`📍 ${esc(progress)}`);
-  const wanters = wantersOf(item);
-  if (item.status === 'want' && wanters.length > 1) lines.push(`👍 Хотят: ${esc(wanters.join(', '))}`);
-  const watchLine = watchText(m);
-  if (watchLine) lines.push(`📺 ${esc(watchLine)}`);
 
-  if (item.description) lines.push('', esc(trimTo(item.description, 350)));
-  if (item.note) lines.push('', `📝 ${esc(item.note)}`);
-
-  const links = [];
-  const linkName = (item.type === 'game' || item.type === 'video') && m.site
-    ? m.site
-    : { purchase: 'магазин', event: 'билеты', place: 'сайт', game: 'магазин', video: 'видео' }[item.type] || 'источник';
-  if (item.url) links.push(`<a href="${esc(item.url)}">${esc(linkName)}</a>`);
-  if (m.maps_url) links.push(`<a href="${esc(m.maps_url)}">карта</a>`);
-  const watch = canWatch(item) ? watchUrl(item, m) : null;
-  if (watch) links.push(`<a href="${esc(watch)}">где смотреть</a>`);
-  const cal = calendarUrl(item, m);
-  if (cal) links.push(`<a href="${esc(cal)}">в календарь</a>`);
-  if (siteUrl) {
-    const itemUrl = item.id ? `${siteUrl.replace(/\/$/, '')}/#item=${item.id}` : siteUrl;
-    links.push(`<a href="${esc(itemUrl)}">полка</a>`);
+  const ours = [];
+  if (m.ticket_date) {
+    const when = upFirst(whenText(m.ticket_date, m.ticket_time));
+    ours.push(`🎫 <b>${esc(when)}</b>${!isEvent && m.venue ? ` · ${esc(m.venue)}` : ''}`);
   }
-  const by = item.added_by ? `добавил(а) ${esc(item.added_by)}` : '';
-  lines.push('', [by, links.join(' · ')].filter(Boolean).join(' · '));
+  const state = stateLine(item, m);
+  if (state) ours.push(esc(state));
+  if (item.status !== 'done' && watchText(m)) ours.push(`📺 ${esc(watchText(m))}`);
+  if (item.note) ours.push(`📝 ${esc(item.note)}`);
+  if (ours.length) lines.push('', ...ours);
+
+  const description = maxDescription ? trimTo(cleanDescription(item.description), maxDescription) : '';
+  if (description) lines.push('', `<blockquote expandable>${esc(description)}</blockquote>`);
+
+  const footer = [];
+  if (item.added_by) footer.push(esc([item.added_by, item.created_at && shortDate(item.created_at.slice(0, 10))].filter(Boolean).join(', ')));
+  const linkName = (['game', 'video'].includes(item.type) && m.site) || LINK_NAME[item.type]
+    || (/themoviedb\.org/.test(item.url || '') ? 'TMDB' : 'источник');
+  if (item.url) footer.push(`<a href="${esc(item.url)}">${esc(linkName)}</a>`);
+  if (m.maps_url) footer.push(`<a href="${esc(m.maps_url)}">карта</a>`);
+  if (footer.length) lines.push(...(description ? [] : ['']), footer.join(' · '));
   return lines.join('\n');
 }
 
-/** Кнопки оценки от 1 до 10 (после «посмотрели» и по кнопке «Оценить»). */
-export function ratingKeyboard(id) {
-  const row = (from) => Array.from({ length: 5 }, (_, i) => button(String(from + i), `rt:${id}:${from + i}`));
-  return { inline_keyboard: [row(1), row(6), [button('Пропустить', `rt:${id}:x`)]] };
+/** Длина текста без разметки: так её считает Telegram. */
+const visibleLength = (html) => html.replace(/<[^>]+>/g, '').replace(/&(?:lt|gt|amp);/g, '&').length;
+
+/** Карточка, которая точно влезет: подпись к фото — до 1024 знаков, сообщение — до 4096. */
+export function fitCardText(item, { header, limit = 1024 } = {}) {
+  for (const maxDescription of [700, 450, 250, 120, 0]) {
+    const text = cardText(item, { header, maxDescription });
+    if (visibleLength(text) <= limit) return text;
+  }
+  return cardText({ ...item, note: null, title: trimTo(item.title, 200) }, { header, maxDescription: 0 });
 }
 
 /** Можно ли искать похожее через TMDB. */
@@ -450,54 +504,98 @@ export function canSuggestSimilar(item) {
   return /^tmdb:(movie|tv):\d+$/.test(item?.source || '');
 }
 
-/**
- * Кнопки под карточкой. mode: 'main' | 'type' | 'confirm-delete'.
- * viewer — имя того, в чьём личном чате карточка (для «Тоже хочу»), extraRows — дополнительные ряды.
- */
-export function cardKeyboard(item, mode = 'main', { randomType = null, viewer = null, extraRows = [] } = {}) {
-  const id = item.id;
-  if (mode === 'type') {
-    const rows = [];
-    const entries = Object.entries(TYPES);
-    for (let i = 0; i < entries.length; i += 3) {
-      rows.push(entries.slice(i, i + 3).map(([k, v]) => button(`${v.icon} ${v.one}`, `ty:${id}:${k}`)));
-    }
-    rows.push([button('← Назад', `v:${id}`)]);
-    return { inline_keyboard: rows };
+/** Telegram не принимает сообщение целиком, если адрес в кнопке ему не нравится, поэтому сомнительные не ставим. */
+function linkButton(text, url) {
+  try {
+    const u = new URL(url);
+    return /^https?:$/.test(u.protocol) && u.hostname.includes('.') && u.href.length < 2000 ? { text, url: u.href } : null;
+  } catch {
+    return null;
   }
+}
+
+/** Кнопка, которая открывает запись на полке: в личке — прямо внутри Telegram, в группе — ссылкой. */
+export function openButton(siteUrl, { itemId = null, isPrivate = true, text = '📚 Открыть' } = {}) {
+  if (!siteUrl) return null;
+  const site = siteUrl.replace(/\/$/, '');
+  if (isPrivate) return { text, web_app: { url: itemId ? `${site}/?item=${itemId}` : site } };
+  return linkButton(text, itemId ? `${site}/#item=${itemId}` : site);
+}
+
+const inPairs = (buttons) => {
+  const rows = [];
+  for (let i = 0; i < buttons.length; i += 2) rows.push(buttons.slice(i, i + 2));
+  return rows;
+};
+
+/** Оценка от 1 до 10 на месте кнопок карточки: после «Посмотрено» и по кнопке «Оценить». */
+function ratingRows(item, viewer) {
+  const mine = viewer ? ratingsOf(item)[viewer] : null;
+  const row = (from) => Array.from({ length: 5 }, (_, i) => from + i)
+    .map((n) => button(n === mine ? `● ${n}` : String(n), `rt:${item.id}:${n}:c`));
+  const last = mine
+    ? [button('Убрать оценку', `rt:${item.id}:0:c`), button('← Назад', `rt:${item.id}:x:c`)]
+    : [button('Пропустить', `rt:${item.id}:x:c`)];
+  return [row(1), row(6), last];
+}
+
+/** Нижний ряд карточки. «Да, удалить» встаёт ровно туда, где была «Удалить»: второй быстрый тап попадает в неё. */
+export function toolsRow(item, { siteUrl = null, isPrivate = true, confirm = false } = {}) {
+  if (confirm) return [button('↩️ Отмена', `v:${item.id}`), button('🗑 Да, удалить', `dy:${item.id}`)];
+  return [
+    openButton(siteUrl, { itemId: item.id, isPrivate }),
+    button('⋯ Ещё', `mr:${item.id}`),
+    button('🗑 Удалить', `dl:${item.id}`),
+  ].filter(Boolean);
+}
+
+/**
+ * Кнопки под карточкой. mode: 'main' | 'more' | 'type' | 'rate' | 'confirm-delete'.
+ * viewer — имя того, в чьём личном чате карточка (для «Тоже хочу» и своей оценки), extraRows — дополнительные ряды.
+ */
+export function cardKeyboard(item, mode = 'main', { randomType = null, viewer = null, extraRows = [], siteUrl = null, isPrivate = true } = {}) {
+  const id = item.id;
+  const m = parseMeta(item.meta);
+  const extra = [...(randomType ? [[button('🎲 Другой вариант', `rd:${randomType}:${id}`)]] : []), ...extraRows];
+
+  if (mode === 'type') {
+    const types = Object.entries(TYPES).map(([k, v]) => button(`${k === item.type ? '● ' : `${v.icon} `}${v.one}`, `ty:${id}:${k}`));
+    return { inline_keyboard: [...inPairs(types), [button('← Назад', `mr:${id}`)], ...extra] };
+  }
+  if (mode === 'rate') return { inline_keyboard: [...ratingRows(item, viewer), ...extra] };
+  if (mode === 'more') {
+    const more = [button('🏷 Сменить тип', `tm:${id}`)];
+    if (canRefresh(item)) more.push(button('🔄 Обновить', `rf:${id}`));
+    if (canWatch(item)) more.push(button('🔗 Своя ссылка', `wl:${id}`));
+    if (item.status !== 'done' && canSuggestSimilar(item)) more.push(button('🎯 Похожее', `sm:${id}`));
+    return { inline_keyboard: [...inPairs(more), [button('← Назад', `v:${id}`)], ...extra] };
+  }
+
   const statusRow = STATUSES.map((s) => {
     const label = statusLabel(item.type, s);
     return button(item.status === s ? `● ${label}` : label, `st:${id}:${s}`);
   });
-  const tools = [button('🏷 Тип', `tm:${id}`)];
-  if (canRefresh(item)) tools.push(button('🔄 Обновить', `rf:${id}`));
-  tools.push(button('🗑 Удалить', `dl:${id}`));
 
-  // Подтверждение удаления встаёт на место тех же кнопок, а «Да, удалить» — ровно туда, где была «Удалить»:
-  // быстрый второй тап по тому же месту попадает в подтверждение, а не в соседнюю кнопку.
-  const toolsRow = mode === 'confirm-delete'
-    ? [button('↩️ Отмена', `v:${id}`), button('🗑 Да, удалить', `dy:${id}`)]
-    : tools;
-  const rows = [statusRow, toolsRow];
-  const extraRow = [];
-  if (canHaveTickets(item)) {
-    const label = item.type === 'event' ? '📅 Дата билетов' : '🎫 Билеты в кино';
-    extraRow.push(button(label, `tk:${id}`));
-  }
-  if (canWatch(item)) extraRow.push(button('📺 Где смотреть', `wl:${id}`));
-  if (extraRow.length) rows.push(extraRow);
-  const more = [];
-  if (item.status === 'done') more.push(button('⭐ Оценить', `ra:${id}`));
-  if (item.status === 'in_progress' && (item.type === 'series' || item.type === 'anime')) more.push(button('➕ Серия', `pg:${id}`));
-  if (canSuggestSimilar(item)) more.push(button('🎯 Похожее', `sm:${id}`));
+  // Только то, что имеет смысл сейчас: остальное — под «Ещё».
+  const now = [];
+  if (item.status === 'done') now.push(button('⭐ Оценить', `ra:${id}`));
+  if (item.status === 'in_progress' && ['series', 'anime'].includes(item.type)) now.push(button('➕ Серия', `pg:${id}`));
   if (viewer && item.status === 'want' && item.added_by && viewer !== item.added_by) {
-    const mine = wantersOf(item).includes(viewer);
-    more.push(button(mine ? '✓ Тоже хочу' : '👍 Тоже хочу', `tw:${id}`));
+    now.push(button(wantersOf(item).includes(viewer) ? '✓ Тоже хочу' : '👍 Тоже хочу', `tw:${id}`));
   }
-  if (more.length) rows.push(more);
-  if (item.type === 'video') rows.push([button('🔍 Распознать, что внутри', `rv:${id}`)]);
-  if (!item.poster_url) rows.push([button('🖼 Найти картинку', `pi:${id}`)]);
-  if (randomType) rows.push([button('🎲 Другой вариант', `rd:${randomType}:${id}`)]);
-  for (const r of extraRows) rows.push(r);
-  return { inline_keyboard: rows };
+  if (canHaveTickets(item, m)) now.push(button(m.ticket_date ? '🎫 Изменить дату' : '🎫 Билеты', `tk:${id}`));
+  if (m.ticket_date && m.ticket_date >= today()) {
+    now.push(linkButton('📅 В календарь', googleCalendarUrl({ ...item, title: trimTo(item.title, 80), description: null }, m)));
+  }
+  if (canWatch(item) && item.status !== 'done') now.push(linkButton('📺 Где смотреть', watchUrl(item, m)));
+  if (item.status === 'done' && canSuggestSimilar(item)) now.push(button('🎯 Похожее', `sm:${id}`));
+  if (item.type === 'video') now.push(button('🔍 Что внутри?', `rv:${id}`));
+  if (!item.poster_url) now.push(button('🖼 Найти картинку', `pi:${id}`));
+
+  return {
+    inline_keyboard: [
+      statusRow, ...inPairs(now.filter(Boolean)),
+      toolsRow(item, { siteUrl, isPrivate, confirm: mode === 'confirm-delete' }), ...extra,
+    ],
+  };
 }

@@ -116,3 +116,32 @@ export function looksLikeDate(text) {
   const ok = /^(в|во|at|am|pm|утра|вечера|дня|ночи|ч|час|часов|года?|г|сегодня|завтра|послезавтра|понедельник|вторник|среду|четверг|пятницу|субботу|воскресенье)$/;
   return words.every((w) => ok.test(w) || MONTH_STEMS.some((stems) => stems.some((st) => w.startsWith(st))));
 }
+
+// ---------- время по Дублину (напоминания, сводка) ----------
+
+const TZ = 'Europe/Dublin';
+
+/** Дата и время по Дублину: { date: '2026-12-19', hour: 20, weekday: 'Sat' }. */
+export function dublinParts(now = new Date()) {
+  const f = new Intl.DateTimeFormat('en-GB', {
+    timeZone: TZ, year: 'numeric', month: '2-digit', day: '2-digit', hour: '2-digit', minute: '2-digit', weekday: 'short', hourCycle: 'h23',
+  });
+  const p = Object.fromEntries(f.formatToParts(now).map((x) => [x.type, x.value]));
+  return { date: `${p.year}-${p.month}-${p.day}`, hour: Number(p.hour), minute: Number(p.minute), weekday: p.weekday };
+}
+
+/** Местное время в Дублине → момент в UTC (учитывает летнее время). */
+export function dublinToUtc(date, time = '00:00') {
+  const [y, mo, d] = date.split('-').map(Number);
+  const [h, mi] = time.split(':').map(Number);
+  const guess = Date.UTC(y, mo - 1, d, h, mi);
+  const p = dublinParts(new Date(guess));
+  const [gy, gmo, gd] = p.date.split('-').map(Number);
+  const shown = Date.UTC(gy, gmo - 1, gd, p.hour, p.minute);
+  return new Date(guess - (shown - guess));
+}
+
+export function addDays(date, n) {
+  const [y, m, d] = date.split('-').map(Number);
+  return new Date(Date.UTC(y, m - 1, d + n)).toISOString().slice(0, 10);
+}

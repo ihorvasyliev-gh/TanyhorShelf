@@ -74,10 +74,11 @@ test('sending a YouTube video saves it directly as video with oEmbed metadata an
     assert.ok(card, 'should send photo card with YouTube thumbnail');
     assert.match(card.body.caption, /Stop Hating Our Youth \| FIBE/);
     assert.match(card.body.caption, /ФАЙБ/);
-    assert.match(card.body.caption, /#item=1/);
-    const cbs = card.body.reply_markup.inline_keyboard.flat().map((b) => b.callback_data);
+    const keys = card.body.reply_markup.inline_keyboard.flat();
+    assert.ok(keys.some((b) => b.web_app?.url === 'https://shelf.pages.dev/?item=1'), 'opens this item in the app');
+    const cbs = keys.map((b) => b.callback_data);
     assert.ok(cbs.includes('rv:1'), 'video card should include recognize button');
-    assert.ok(cbs.includes('rf:1'), 'video card should include refresh button');
+    assert.ok(cbs.includes('mr:1'), 'refresh, type and others are under «Ещё»');
   } finally {
     db.close();
   }

@@ -122,12 +122,20 @@ test('status «done» asks for a rating with buttons; each person has their own 
     await insertItem(db, { type: 'movie', title: 'Барби', year: 2023 }, IGOR);
     const first = await run(db, [cb('st:1:done')]);
     assert.ok(texts(first.calls).some((t) => /Ваша оценка от 1 до 10/.test(t)));
-    assert.ok(buttons(first.calls).includes('rt:1:8'));
+    assert.ok(buttons(first.calls).includes('rt:1:8:c'));
+    assert.ok(!first.calls.some((c) => c.method === 'sendMessage'), 'оценка в той же карточке, без нового сообщения');
 
-    await run(db, [cb('rt:1:8', 101), cb('rt:1:6', 202)]);
-    const item = await getItem(db, 1);
+    // Второй — кнопкой из старого отдельного вопроса: она тоже должна работать.
+    const rated = await run(db, [cb('rt:1:8:c', 101), cb('rt:1:6', 202)]);
+    assert.ok(buttons(rated.calls.filter((c) => c.method === 'editMessageText').slice(0, 1)).includes('st:1:done'), 'кнопки карточки вернулись');
+    let item = await getItem(db, 1);
     assert.deepEqual(parseMeta(item.meta).ratings, { Игорь: 8, Таня: 6 });
     assert.equal(item.rating, 7, 'общая оценка — среднее');
+
+    const again = await run(db, [cb('ra:1'), cb('rt:1:0:c'), cb('rt:1:x:c')]);
+    assert.ok(again.calls[1].body.reply_markup.inline_keyboard.flat().some((b) => b.text === '● 8'), 'видно свою прошлую оценку');
+    item = await getItem(db, 1);
+    assert.deepEqual(parseMeta(item.meta).ratings, { Таня: 6 }, 'свою оценку можно убрать, чужая остаётся');
   } finally {
     db.close();
   }
@@ -358,8 +366,8 @@ test('runCron sets the bot up once after a deploy and is throttled', async () =>
     });
     assert.equal(methods.filter((m) => m === 'setWebhook').length, 1);
     assert.ok(methods.includes('setChatMenuButton'));
-    // Кнопка «📋 Меню» под полем ввода приходит обоим один раз.
-    assert.equal(methods.filter((m) => m === 'sendMessage').length, 2);
+    // Кнопка «📋 Меню» под полем ввода и рассказ об обновлении приходят обоим один раз.
+    assert.equal(methods.filter((m) => m === 'sendMessage').length, 4);
   } finally {
     db.close();
   }

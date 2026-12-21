@@ -138,3 +138,23 @@ export function parsePickCommand(text) {
   const kind = /посмотреть|глянуть/.test(verb) ? 'watch' : verb === 'почитать' ? 'read' : verb === 'поиграть' ? 'play' : null;
   return { kind, rest: (m[2] || '').replace(/[?!.]+$/, '').trim() };
 }
+
+// ---------- тип в начале запроса ----------
+
+// Слово в начале сообщения подсказывает тип: «книга Мастер и Маргарита».
+const PREFIXES = [
+  [/^(фильм|кино|movie)(?=[\s:—-]|$)[\s:—-]*/i, 'movie'],
+  [/^(сериал|series|show)(?=[\s:—-]|$)[\s:—-]*/i, 'series'],
+  [/^(аниме|anime)(?=[\s:—-]|$)[\s:—-]*/i, 'anime'],
+  [/^(книга|книгу|book)(?=[\s:—-]|$)[\s:—-]*/i, 'book'],
+  [/^(игра|игру|game)(?=[\s:—-]|$)[\s:—-]*/i, 'game'],
+  [/^(видео|ютуб|youtube|video)(?=[\s:—-]|$)[\s:—-]*/i, 'video'],
+  [/^(купить|покупка|хочу купить|buy)(?=[\s:—-]|$)[\s:—-]*/i, 'purchase'],
+  [/^(другое|other)(?=[\s:—-]|$)[\s:—-]*/i, 'other'],
+];
+
+/** «книга Мастер и Маргарита» → { forced: 'book', query: 'Мастер и Маргарита' }. */
+export function splitType(text) {
+  const hit = PREFIXES.find(([re]) => re.test(text));
+  return hit ? { forced: hit[1], query: text.replace(hit[0], '').trim() } : { forced: null, query: text };
+}
