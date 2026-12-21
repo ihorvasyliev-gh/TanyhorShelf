@@ -1,7 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { watchProviders } from '../src/lib/sources.js';
-import { cardText, watchText, watchUrl } from '../src/lib/items.js';
+import { cardText, cardKeyboard, watchText, watchUrl } from '../src/lib/items.js';
 
 const sample = {
   results: {
@@ -32,12 +32,14 @@ test('watchProviders falls back to rent/buy and to null', () => {
   assert.equal(watchProviders(undefined), null);
 });
 
+const watchButton = (item) => cardKeyboard(item).inline_keyboard.flat().find((b) => /Где смотреть/.test(b.text));
+
 test('movie card shows where to watch and a link', () => {
   const meta = { watch: watchProviders(sample) };
   const item = { id: 1, type: 'movie', title: 'Терминатор 2', status: 'want', meta: JSON.stringify(meta) };
-  const text = cardText(item, 'https://shelf.example');
-  assert.match(text, /📺 Netflix, Prime Video/);
-  assert.match(text, /<a href="https:\/\/www\.themoviedb\.org\/movie\/280\/watch\?locale=IE">где смотреть<\/a>/);
+  assert.match(cardText(item), /📺 Netflix, Prime Video/);
+  assert.equal(watchButton(item).url, 'https://www.themoviedb.org/movie/280/watch?locale=IE');
+  assert.equal(watchButton({ ...item, status: 'done' }), undefined, 'посмотренному не нужна');
 });
 
 test('without providers the link searches JustWatch; non-video types get none', () => {
@@ -46,6 +48,8 @@ test('without providers the link searches JustWatch; non-video types get none', 
     watchUrl({ title: 'Подмена', original_title: 'Changeling' }, {}),
     'https://www.justwatch.com/ie/search?q=Changeling',
   );
-  const book = cardText({ id: 2, type: 'book', title: 'Дюна', status: 'want', meta: '{}' }, 'https://shelf.example');
-  assert.doesNotMatch(book, /где смотреть/);
+  assert.equal(watchButton({ id: 2, type: 'book', title: 'Дюна', status: 'want', meta: '{}' }), undefined);
+  // Telegram не примет всю карточку из-за одного странного адреса, поэтому такой кнопки просто нет.
+  const odd = { id: 3, type: 'movie', title: 'Дюна', status: 'want', meta: JSON.stringify({ watch_url: 'https://localhost/x' }) };
+  assert.equal(watchButton(odd), undefined);
 });

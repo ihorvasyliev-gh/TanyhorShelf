@@ -110,7 +110,3 @@ export async function pictureFromPhoto(ctx, item, fileId) {
   if (!okImage(shot)) return null;
   return attach(ctx, item, shot, { source: 'telegram', kind: 'photo' });
 }
-
-export function deleteImages(db, itemId) {
-  return db.prepare('DELETE FROM images WHERE item_id = ?').bind(itemId).run();
-}

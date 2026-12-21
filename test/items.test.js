@@ -25,17 +25,21 @@ test('video type labels, cardText deep links, and cardKeyboard actions work prop
     added_by: 'Игорь',
   };
 
-  const text = cardText(item, 'https://shelf.pages.dev');
+  const text = cardText(item);
   assert.match(text, /Stop Hating Our Youth \| FIBE/);
   assert.match(text, /ФАЙБ/);
-  assert.match(text, /47 мин/);
+  assert.match(text, /47\sмин/);
   assert.match(text, /⭐ 9\/10/);
   assert.match(text, /href="https:\/\/youtu\.be\/hvuYbXEa_K4">YouTube<\/a>/);
-  assert.match(text, /href="https:\/\/shelf\.pages\.dev\/#item=42">полка<\/a>/);
 
-  const kb = cardKeyboard(item, 'main', { randomType: 'video' });
+  const siteUrl = 'https://shelf.pages.dev/';
+  const kb = cardKeyboard(item, 'main', { randomType: 'video', siteUrl });
   const callbacks = kb.inline_keyboard.flat().map((b) => b.callback_data);
-  assert.ok(callbacks.includes('rf:42'));
+  const open = (keyboard) => keyboard.inline_keyboard.flat().find((b) => /Открыть/.test(b.text));
+  assert.equal(open(kb).web_app.url, 'https://shelf.pages.dev/?item=42', 'в личке полка открывается внутри Telegram');
+  assert.equal(open(cardKeyboard(item, 'main', { siteUrl, isPrivate: false })).url, 'https://shelf.pages.dev/#item=42', 'в группе — ссылкой');
+  assert.ok(callbacks.includes('mr:42'));
+  assert.ok(cardKeyboard(item, 'more').inline_keyboard.flat().some((b) => b.callback_data === 'rf:42'));
   assert.ok(callbacks.includes('rv:42'));
   assert.ok(callbacks.includes('rd:video:42'));
   assert.ok(!callbacks.includes('pi:42'));

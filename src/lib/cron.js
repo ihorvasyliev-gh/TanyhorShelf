@@ -4,9 +4,9 @@
 // если давно не запускалась. Повторный запуск безопасен: каждое напоминание уходит один раз.
 import { allowedUsers, esc } from './telegram.js';
 import { kvGet, kvSet } from './kv.js';
-import { autoSetup } from './setup.js';
+import { autoSetup, needsSetup } from './setup.js';
 import { tmdbDetails } from './sources.js';
-import { parseMeta, updateItem, ticketLine } from './items.js';
+import { parseMeta, updateItem, ticketLine, cleanImages } from './items.js';
 import { sendCard } from './bot.js';
 import { dublinParts, dublinToUtc, addDays } from './dates.js';
 import { weeklyDigest } from './digest.js';
@@ -120,7 +120,9 @@ export async function tmdbChecks(ctx, now = new Date(), limit = 6) {
 export async function runCron(env, siteUrl, { minGapMin = 20, now = new Date() } = {}) {
   if (!env.DB || !env.TELEGRAM_BOT_TOKEN) return { ok: false, error: 'not configured' };
   const last = await kvGet(env.DB, 'cron_last');
-  if (last && now - Date.parse(last) < minGapMin * 60_000) return { ok: true, skipped: true, last };
+  // Сразу после деплоя настройку бота не откладываем, даже если проход был только что.
+  const recent = last && now - Date.parse(last) < minGapMin * 60_000;
+  if (recent && !await needsSetup(env, siteUrl)) return { ok: true, skipped: true, last };
   await kvSet(env.DB, 'cron_last', now.toISOString());
 
   const ctx = makeCtx(env, siteUrl);
@@ -137,6 +139,7 @@ export async function runCron(env, siteUrl, { minGapMin = 20, now = new Date() }
   await step('reminders', () => ticketReminders(ctx, now));
   await step('tmdb', () => tmdbChecks(ctx, now));
   await step('digest', () => weeklyDigest(ctx, now));
+  await step('images', async () => (await cleanImages(env.DB))?.meta?.changes ?? 0);
   await Promise.allSettled(ctx.later);
   return out;
 }

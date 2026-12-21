@@ -2,6 +2,8 @@
 // потому что Telegram подписывает данные пользователя токеном бота.
 // https://core.telegram.org/bots/webapps#validating-data-received-via-the-mini-app
 
+import { allowedUsers } from './telegram.js';
+
 const enc = new TextEncoder();
 
 async function hmac(keyBytes, data) {
@@ -33,6 +35,20 @@ export async function validateInitData(initData, botToken, { maxAgeSec = 7 * 24 
   try { user = JSON.parse(params.get('user') || 'null'); } catch { user = null; }
   if (!user?.id) return null;
   return { user, authDate };
+}
+
+/** Кто прислал запрос из приложения: { id, name } из ALLOWED_USERS или null. */
+export async function authorize(request, env) {
+  const auth = await validateInitData(request.headers.get('X-Telegram-Init-Data') || '', env.TELEGRAM_BOT_TOKEN);
+  const id = auth ? Number(auth.user.id) : null;
+  const name = id ? allowedUsers(env).get(id) : null;
+  return name ? { id, name } : null;
+}
+
+export function json(body, status = 200) {
+  return new Response(JSON.stringify(body), {
+    status, headers: { 'Content-Type': 'application/json; charset=utf-8', 'Cache-Control': 'no-store' },
+  });
 }
 
 /** Подписать initData (для тестов). */

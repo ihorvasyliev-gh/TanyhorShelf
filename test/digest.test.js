@@ -164,7 +164,7 @@ test('bot: /digest sends the digest now, t.me/<bot>?start=i_N opens the card', a
     });
     const texts = calls.filter((c) => c.method === 'sendMessage').map((c) => c.body.text);
     assert.match(texts[0], /Неделя на полке[\s\S]*Дюна/);
-    assert.match(texts[1], /<b>Дюна<\/b> \(2021\)/, 'карточка записи');
+    assert.match(texts[1], /<b>Дюна<\/b>\n🎬 Фильм · 2021/, 'карточка записи');
     assert.equal(texts[2], 'Такой записи уже нет.');
     assert.ok(!texts.some((t) => /Кнопка «📋 Меню»/.test(t)), 'ссылка на запись не показывает меню');
   } finally {
