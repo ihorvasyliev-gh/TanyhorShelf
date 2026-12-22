@@ -8,9 +8,9 @@ import { tgApiBase } from './telegram.js';
 // Веб-поиск запускается только кнопкой и идёт через более дешёвый Sonnet.
 export function claudeModels(env) {
   return {
-    vision: env.CLAUDE_MODEL_VISION || 'claude-opus-5-5',
-    text: env.CLAUDE_MODEL_TEXT || 'claude-opus-5-5',
-    search: env.CLAUDE_MODEL_SEARCH || 'claude-sonnet-5-5',
+    vision: env.CLAUDE_MODEL_VISION || 'claude-opus-5-6',
+    text: env.CLAUDE_MODEL_TEXT || 'claude-opus-5-6',
+    search: env.CLAUDE_MODEL_SEARCH || 'claude-sonnet-5-6',
   };
 }
 const CLAUDE_MEDIA = new Set(['image/jpeg', 'image/png', 'image/gif', 'image/webp']);
@@ -180,7 +180,7 @@ function claudeClient(env, timeout = 60_000) {
   });
 }
 
-// Кэш промптов: одинаковое начало запроса Claude читает из кэша в 20 раз дешевле обычного ввода (Opus 5.5 и Sonnet 5.5).
+// Кэш промптов: одинаковое начало запроса Claude читает из кэша в 20 раз дешевле обычного ввода (Opus 5.6 и Sonnet 5.6).
 // Запись в кэш стоит на 25% дороже, живёт 5 минут и продлевается каждым попаданием,
 // поэтому выгода — когда запросы идут подряд: несколько скриншотов, поиск с несколькими заходами.
 const CACHE = { type: 'ephemeral' };
@@ -216,6 +216,26 @@ function claudeParams(env, model, content, extra) {
   return params;
 }
 
+/**
+ * Запрос с ответом по схеме. Модели 5.6 могут остановиться, так и не попав в схему (schema_enforcement_failed):
+ * такой ответ бывает пустым или оборванным, его нельзя разбирать. Повторяем один раз, потом сдаёмся.
+ * Отказ (refusal) тоже возвращает null.
+ */
+async function askWithSchema(env, params, label) {
+  const client = claudeClient(env);
+  for (let i = 0; i < 2; i++) {
+    const msg = await client.beta.messages.create(params);
+    logUsage(label, msg);
+    if (msg.stop_reason === 'refusal') {
+      console.log(`claude ${label} ${params.model}: refusal ${msg.stop_details?.category || ''}`);
+      return null;
+    }
+    if (msg.stop_reason !== 'schema_enforcement_failed') return msg;
+    console.log(`claude ${label} ${params.model}: schema_enforcement_failed`);
+  }
+  return null;
+}
+
 function claudeText(msg) {
   return msg.content.filter((b) => b.type === 'text').map((b) => b.text).join('');
 }
@@ -225,17 +245,12 @@ function claudeText(msg) {
  * system — неизменные инструкции (кэшируются), parts — картинка (или ничего), text — то, что меняется от раза к разу.
  */
 async function guessWithClaude(env, { label, system, parts = [], text, model, effort }) {
-  const client = claudeClient(env);
   const output = { format: { type: 'json_schema', schema: SCHEMA } };
   if (effort) output.effort = effort;
-  const msg = await client.beta.messages.create(
-    claudeParams(env, model, [...parts, { type: 'text', text }], { system: cachedSystem(system), output_config: output }),
+  const msg = await askWithSchema(
+    env, claudeParams(env, model, [...parts, { type: 'text', text }], { system: cachedSystem(system), output_config: output }), label,
   );
-  logUsage(label, msg);
-  if (msg.stop_reason === 'refusal') {
-    console.log(`guess ${model}: refusal ${msg.stop_details?.category || ''}`);
-    return null;
-  }
+  if (!msg) return null;
   const result = normalize(parseVisionJson(claudeText(msg)));
   if (!result) console.log(`guess ${model}: unparsable response ${claudeText(msg).slice(0, 300)}`);
   return result ? { ...result, model: msg.model || model } : null;
@@ -647,13 +662,11 @@ export async function pickFromShelf(env, request, items) {
     { type: 'text', text: `The request:\n"${String(request).slice(0, 300)}"` },
   ];
   try {
-    const client = claudeClient(env);
-    const msg = await client.beta.messages.create(claudeParams(env, claudeModels(env).search, content, {
+    const msg = await askWithSchema(env, claudeParams(env, claudeModels(env).search, content, {
       system: PICK_SYSTEM,
       output_config: { format: { type: 'json_schema', schema: PICK_SCHEMA }, effort: 'low' },
-    }));
-    logUsage('pick', msg);
-    if (msg.stop_reason === 'refusal') return { error: 'failed' };
+    }), 'pick');
+    if (!msg) return { error: 'failed' };
     const raw = parseVisionJson(claudeText(msg));
     const known = new Set(items.map((it) => Number(it.id)));
     const picks = (Array.isArray(raw?.picks) ? raw.picks : [])
