@@ -12,7 +12,7 @@ function apiMock(replyText, usage = {}) {
     assert.ok(url.includes('/v1/messages'), url);
     calls.push(JSON.parse(init.body));
     return new Response(JSON.stringify({
-      id: 'msg_1', type: 'message', role: 'assistant', model: 'claude-opus-5-5',
+      id: 'msg_1', type: 'message', role: 'assistant', model: 'claude-opus-5-6',
       content: [{ type: 'text', text: replyText }], stop_reason: 'end_turn', stop_details: null,
       usage: { input_tokens: 10, output_tokens: 5, cache_read_input_tokens: 600, cache_creation_input_tokens: 0, ...usage },
     }), { status: 200, headers: { 'content-type': 'application/json' } });
