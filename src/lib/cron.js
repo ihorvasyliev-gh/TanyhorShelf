@@ -7,6 +7,7 @@ import { kvGet, kvSet } from './kv.js';
 import { autoSetup, needsSetup } from './setup.js';
 import { tmdbDetails } from './sources.js';
 import { parseMeta, updateItem, ticketLine, cleanImages } from './items.js';
+import { detailsForBare, applyFresh } from './add.js';
 import { sendCard } from './bot.js';
 import { dublinParts, dublinToUtc, addDays } from './dates.js';
 import { weeklyDigest } from './digest.js';
@@ -111,6 +112,30 @@ export async function tmdbChecks(ctx, now = new Date(), limit = 6) {
   return { checked, notified };
 }
 
+// ---------- пустые карточки ----------
+
+/**
+ * Дозаполняет записи, которые попали на полку без данных из каталога: аниме, которого раньше не находили,
+ * и названия из списков, которых в TMDB ещё не было. Берёт только точное совпадение по названию,
+ * не нашлось — пробует снова через день.
+ */
+export async function fillBare(ctx, now = new Date(), limit = 6) {
+  if (!ctx.env.TMDB_TOKEN) return 0;
+  const { results } = await ctx.db.prepare(
+    `SELECT * FROM items WHERE source IS NULL AND url IS NULL
+       AND (type = 'anime' OR (type IN ('movie', 'series') AND json_extract(meta, '$.unmatched') = 1))
+       AND COALESCE(json_extract(meta, '$.looked_at'), '') < ?
+     ORDER BY COALESCE(json_extract(meta, '$.looked_at'), '') ASC, id ASC LIMIT ?`,
+  ).bind(new Date(now - 24 * HOUR).toISOString(), limit).all();
+  let filled = 0;
+  for (const it of results) {
+    const fresh = await detailsForBare(ctx.env, it);
+    if (fresh && await applyFresh(ctx.db, it, fresh, { skipClash: true })) filled += 1;
+    else await updateItem(ctx.db, it.id, { meta: JSON.stringify({ ...parseMeta(it.meta), looked_at: now.toISOString() }) });
+  }
+  return filled;
+}
+
 // ---------- запуск ----------
 
 /**
@@ -139,6 +164,7 @@ export async function runCron(env, siteUrl, { minGapMin = 20, now = new Date() }
   await step('reminders', () => ticketReminders(ctx, now));
   await step('tmdb', () => tmdbChecks(ctx, now));
   await step('digest', () => weeklyDigest(ctx, now));
+  await step('filled', () => fillBare(ctx, now));
   await step('images', async () => (await cleanImages(env.DB))?.meta?.changes ?? 0);
   await Promise.allSettled(ctx.later);
   return out;

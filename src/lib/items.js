@@ -394,7 +394,8 @@ export function shortLine(item) {
 }
 
 export function canRefresh(item) {
-  return Boolean(item?.url || /^(tmdb|gbooks|steam|youtube|link):/.test(item?.source || ''));
+  // Фильм, сериал или аниме без источника поищем в каталоге по названию.
+  return Boolean(item?.url || /^(tmdb|gbooks|steam|youtube|link):/.test(item?.source || '') || canWatch(item));
 }
 
 const WATCH_TYPES = new Set(['movie', 'series', 'anime']);

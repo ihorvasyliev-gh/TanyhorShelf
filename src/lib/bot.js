@@ -1,7 +1,7 @@
 // Логика бота: сообщения и нажатия кнопок.
 import { tg, allowedUsers, esc, button, trimTo } from './telegram.js';
 import {
-  searchTmdb, tmdbDetails, bookDetails, itemFromLink, fetchPage, steamDetails, epicSearchUrl,
+  tmdbDetails, bookDetails, itemFromLink, fetchPage, steamDetails, epicSearchUrl,
   parseYouTubeUrl, youtubeDetails, youtubeBestThumb, isTikTokUrl, tiktokOembed, canonicalLinkUrl, isBlockedPage,
   tmdbRecommendations,
 } from './sources.js';
@@ -22,7 +22,9 @@ import { searchList, parseQuery, sameTitle, titleContains, wantersOf } from '../
 import {
   parseAction, isShelfQuestion, endsWithQuestion, splitList, parseProgress, parseEdit, splitYear, parsePickCommand, splitType,
 } from './intent.js';
-import { findCandidates, catalogDetails, normTitle } from './add.js';
+import {
+  findCandidates, catalogDetails, candidateData, normTitle, findForGuess, bestMatch, isBare, detailsForBare, applyFresh,
+} from './add.js';
 import { parseTicketDate, looksLikeDate } from './dates.js';
 import { MENU_REPLY_KEYBOARD } from './setup.js';
 import { sendDigest } from './digest.js';
@@ -636,33 +638,6 @@ async function productSearchFromPending(ctx, chatId, pending, msgId) {
   });
 }
 
-/** Одна догадка модели → совпадения в базах; ближайшие по году сверху. */
-async function findForGuess(ctx, g) {
-  const type = g.type === 'unknown' ? null : g.type;
-  const media = type === 'movie' ? 'movie' : ['series', 'anime'].includes(type) ? 'tv' : null;
-  const closeness = (c) => (!g.year || !c.year ? 2 : Math.min(Math.abs(c.year - g.year), 2));
-  const titles = [g.title, g.original_title].filter(Boolean);
-
-  let list = [];
-  const add = (items) => {
-    for (const c of items) if (!list.some((x) => x.kind === c.kind && x.media === c.media && x.id === c.id)) list.push(c);
-  };
-  for (const q of titles) {
-    if (media) add(await searchTmdb(ctx.env, q, media, 20));
-    else add(await findCandidates(ctx.env, type === 'book' && g.author ? `${q} ${g.author}` : q, type));
-    if (list.some((c) => closeness(c) <= 1)) break;
-  }
-  // Год не совпал ни с чем: в TMDB бывает много одноимённых, ищем прицельно по году.
-  if (media && g.year && !list.some((c) => closeness(c) <= 1)) {
-    for (const q of titles) add(await searchTmdb(ctx.env, q, media, 5, g.year));
-  }
-  if (type === 'anime') list = list.map((c) => ({ ...c, type: 'anime' }));
-  return list
-    .map((c, i) => ({ c, i }))
-    .sort((a, b) => closeness(a.c) - closeness(b.c) || a.i - b.i)
-    .map(({ c }) => c);
-}
-
 /** Показать варианты кнопками (или обновить сообщение editMessageId). */
 async function offerCandidates(ctx, chatId, {
   query, forced, candidates, intro, url = null, editMessageId = null, web = null, noRaw = false, extra = null,
@@ -856,14 +831,17 @@ async function offerGuess(ctx, chatId, seen, { statusId = null, url = null, web 
   if (seen.is_list && seen.candidates?.length > 1) {
     const entries = seen.candidates
       .filter((c) => c.title && !['event', 'place', 'purchase'].includes(c.type))
-      .map((c) => ({ title: c.title, type: c.type === 'unknown' ? null : c.type, year: c.year || null }));
+      .map((c) => ({
+        title: c.title, type: c.type === 'unknown' ? null : c.type, year: c.year || null,
+        original_title: c.original_title || null, author: c.author || null,
+      }));
     if (entries.length > 1) return offerList(ctx, chatId, entries, { intro: 'Похоже, тут подборка. Что добавить на полку?', editMessageId: statusId });
   }
   const guesses = (seen.candidates?.length ? seen.candidates : [{ type: seen.type, title: seen.title, year: seen.year, author: seen.author }])
     .filter((g) => g.title && g.type !== 'event' && g.type !== 'place');
 
   // Каждую догадку ищем отдельно и берём лучшие совпадения, чтобы в кнопках были разные варианты.
-  const found = await Promise.all(guesses.map((g) => findForGuess(ctx, g)));
+  const found = await Promise.all(guesses.map((g) => findForGuess(ctx.env, g)));
   const candidates = [];
   const keys = new Set();
   found.forEach((list, i) => {
@@ -1013,14 +991,18 @@ function rateHeader(item) {
 
 // ---------- несколько названий сразу ----------
 
-/** Список названий → по лучшему варианту на каждое, с галочками. entries: [{ title, type, year }]. */
+const LIST_MAX = 8; // больше не успеть: у Cloudflare ограничено число запросов за один вызов
+
+/** Список названий → по лучшему варианту на каждое, с галочками. entries: [{ title, type, year, original_title, author }]. */
 async function offerList(ctx, chatId, entries, { intro = 'Что добавить?', editMessageId = null } = {}) {
-  const list = entries.slice(0, 8);
+  const list = entries.slice(0, LIST_MAX);
+  const rest = entries.slice(LIST_MAX);
+  if (rest.length) intro += `\nВзял первые ${LIST_MAX}, остальные пришлите отдельно: ${rest.map((e) => esc(e.title)).join(', ')}.`;
   await tg(ctx.env, 'sendChatAction', { chat_id: chatId, action: 'typing' });
   const found = await Promise.all(list.map(async (e) => {
-    const { title, year } = e.year ? { title: e.title, year: e.year } : splitYear(e.title);
-    const cands = await findCandidates(ctx.env, title, e.type || null, year).catch(() => []);
-    return { title, type: e.type || null, cand: cands[0] || null, on: true };
+    const guess = { ...e, type: e.type || null, ...(e.year ? {} : splitYear(e.title)) };
+    const cand = await bestMatch(ctx.env, guess).catch(() => null);
+    return { ...guess, cand, on: true };
   }));
   const pid = await savePending(ctx.db, chatId, { list: found });
   return renderList(ctx, chatId, pid, found, { intro, editMessageId });
@@ -1028,7 +1010,7 @@ async function offerList(ctx, chatId, entries, { intro = 'Что добавит�
 
 function listLabel(e) {
   const c = e.cand;
-  if (!c) return `✍️ ${e.title}`;
+  if (!c) return `✍️ ${e.title}${e.year ? ` (${e.year})` : ''}`;
   const icon = (TYPES[c.type] || TYPES.other).icon;
   const sub = [c.year, c.author].filter(Boolean).join(', ');
   return `${icon} ${c.title}${sub ? ` (${sub})` : ''}`;
@@ -1081,10 +1063,18 @@ async function onListChoice(ctx, message, pid, choice, user, answer) {
   for (const e of list.filter((x) => x.on)) {
     const c = e.cand;
     let data = await catalogDetails(ctx.env, c);
-    if (!data && c) data = { type: c.type, title: c.title, year: c.year, meta: c.author ? { author: c.author } : {} };
-    if (!data) data = { type: e.type || 'other', title: e.title };
+    if (!data && c) data = candidateData(c);
+    if (data && e.type === 'anime') data.type = 'anime';
+    // unmatched: в каталоге пока нет, /cron поищет ещё раз позже.
+    if (!data) {
+      data = {
+        type: e.type || 'other', title: e.title, original_title: e.original_title, year: e.year,
+        meta: { unmatched: true, ...(e.author ? { author: e.author } : {}) },
+      };
+    }
     const { item, duplicate } = await insertItem(ctx.db, data, user);
     (duplicate ? dupes : added).push(item);
+    if (!duplicate && !item.poster_url) ctx.later.push(ensurePicture(ctx, item));
   }
   const lines = [];
   if (added.length) lines.push(`✅ <b>На полке ${added.length === 1 ? 'новая запись' : `новых записей: ${added.length}`}</b>`);
@@ -1469,7 +1459,7 @@ async function fetchFreshForItem(ctx, item) {
     });
   }
   if (item.url) return itemFromLink(ctx.env, item.url);
-  return null;
+  return detailsForBare(ctx.env, item);
 }
 
 /** Кнопка «🔄 Обновить»: переподтянуть метаданные/картинку, сохранив статус, заметку, оценку и билеты. */
@@ -1478,40 +1468,12 @@ async function refreshCard(ctx, message, item) {
   await tg(ctx.env, 'sendChatAction', { chat_id: chatId, action: 'typing' });
   const fresh = await fetchFreshForItem(ctx, item);
   if (!fresh || fresh.blocked) {
-    return say(ctx, chatId, 'Не получилось обновить данные — сайт не ответил или защищён от ботов.');
+    return say(ctx, chatId, isBare(item)
+      ? 'Не нашёл это в каталоге. Проверьте название: ответьте на карточку «= Правильное название» и обновите ещё раз.'
+      : 'Не получилось обновить данные — сайт не ответил или защищён от ботов.');
   }
 
-  const oldMeta = parseMeta(item.meta);
-  const mergedMeta = { ...oldMeta, ...(fresh.meta || {}) };
-  if (oldMeta.ticket_date) mergedMeta.ticket_date = oldMeta.ticket_date;
-  if (oldMeta.ticket_time) mergedMeta.ticket_time = oldMeta.ticket_time;
-  if (oldMeta.venue) mergedMeta.venue = oldMeta.venue;
-
-  const fields = {
-    title: trimTo(fresh.title || item.title, 300),
-    original_title: fresh.original_title ?? item.original_title,
-    year: fresh.year ?? item.year,
-    description: fresh.description ? trimTo(fresh.description, 2000) : item.description,
-    price: fresh.price ?? item.price,
-    url: fresh.url || item.url,
-    meta: JSON.stringify(mergedMeta),
-  };
-  if (item.type === 'other' && fresh.type && fresh.type !== 'other') {
-    fields.type = fresh.type;
-  }
-  if (fresh.poster_url && oldMeta.poster_kind !== 'photo') {
-    fields.poster_url = fresh.poster_url;
-  }
-  if (fresh.source && fresh.source !== item.source) {
-    const clash = await ctx.db
-      .prepare('SELECT id FROM items WHERE source = ? AND id <> ?')
-      .bind(fresh.source, item.id)
-      .first()
-      .catch(() => null);
-    if (!clash) fields.source = fresh.source;
-  }
-
-  let updated = await updateItem(ctx.db, item.id, fields);
+  let updated = await applyFresh(ctx.db, item, fresh);
   if (!updated.poster_url) updated = await ensurePicture(ctx, updated);
 
   if (!message.photo && updated.poster_url) {
@@ -1937,7 +1899,10 @@ async function onCallback(cq, ctx) {
       if (item.poster_url) return answer('Картинка уже есть');
       await answer('Ищу картинку в интернете…');
       await tg(ctx.env, 'sendChatAction', { chat_id: message.chat.id, action: 'upload_photo' });
-      const res = await findPictureOnline(ctx, item);
+      // Пустая запись: сначала ищем её в каталоге, там и постер, и год, и описание.
+      const fresh = await detailsForBare(ctx.env, item).catch(() => null);
+      const full = fresh ? await applyFresh(ctx.db, item, fresh) : item;
+      const res = full.poster_url ? { item: full } : await findPictureOnline(ctx, full);
       if (!res.item.poster_url) {
         const why = res.error === 'no-ai' ? 'Поиск в интернете не подключён.' : 'Не нашёл подходящую картинку.';
         return say(ctx, message.chat.id, `${why} Можно ответить на карточку своей фотографией, и я поставлю её.`);
@@ -2032,7 +1997,7 @@ async function pick(ctx, { chatId, pid, choice, message, user, auto = false }) {
       };
     }
     if (data && pending.forced === 'anime') data.type = 'anime';
-    if (!data) data = { type: c.type, title: c.title, year: c.year, meta: c.author ? { author: c.author } : {} };
+    if (!data) data = candidateData(c);
   }
 
   if (pending.extra?.note && !data.note) data.note = pending.extra.note;
