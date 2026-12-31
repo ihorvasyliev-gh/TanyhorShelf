@@ -38,10 +38,10 @@ function isAnime(details) {
   return animated && japanese;
 }
 
-/** Поиск фильмов и сериалов. media: 'movie' | 'tv' | null (оба). */
-export async function searchTmdb(env, query, media = null, limit = 5, year = null) {
+/** Поиск фильмов и сериалов. media: 'movie' | 'tv' | null (оба). language — на каком языке вернуть названия. */
+export async function searchTmdb(env, query, media = null, limit = 5, year = null, language = 'ru-RU') {
   const path = media ? `/search/${media}` : '/search/multi';
-  const params = { query, language: 'ru-RU', include_adult: 'false' };
+  const params = { query, language, include_adult: 'false' };
   if (year && media === 'movie') params.year = year;
   if (year && media === 'tv') params.first_air_date_year = year;
   const data = await tmdb(env, path, params);
@@ -53,7 +53,7 @@ export async function searchTmdb(env, query, media = null, limit = 5, year = nul
     .map((r) => {
       const title = r.title || r.name;
       const year = yearOf(r.release_date || r.first_air_date);
-      const type = r.media_type === 'movie' ? 'movie' : (isAnime(r) ? 'anime' : 'series');
+      const type = isAnime(r) ? 'anime' : r.media_type === 'movie' ? 'movie' : 'series';
       const original = r.original_title || r.original_name || null;
       return {
         kind: 'tmdb', media: r.media_type, id: r.id, type, title, year,
@@ -74,7 +74,7 @@ export async function tmdbRecommendations(env, media, id, limit = 8) {
     .map((r) => {
       const title = r.title || r.name;
       return {
-        kind: 'tmdb', media, id: r.id, type: media === 'movie' ? 'movie' : (isAnime(r) ? 'anime' : 'series'),
+        kind: 'tmdb', media, id: r.id, type: isAnime(r) ? 'anime' : media === 'movie' ? 'movie' : 'series',
         title, year: yearOf(r.release_date || r.first_air_date),
         popularity: Math.round((Number(r.popularity) || 0) * 10) / 10,
       };
