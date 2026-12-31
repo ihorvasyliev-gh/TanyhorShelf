@@ -1,8 +1,8 @@
 // Полка: читает /api/items и раскладывает записи по полкам.
 // Открытая из бота (Telegram Mini App) полка ещё и правится, и умеет искать новое.
-import { searchList, wantersOf, parseQuery, hasFilters } from '/lib/search.js';
+import { searchList, wantersOf, parseQuery, hasFilters, words } from '/lib/search.js';
 import {
-  TYPES, GROUPS, groupOf, count, plural, whenText, stubDate, hasUpcomingTicket, byTicket, byEvent, doneAt,
+  TYPES, GROUPS, groupOf, count, plural, whenText, stubDate, hasUpcomingTicket, byTicket, byEvent, doneAt, isLastEpisode,
 } from '/lib/catalog.js';
 import { h, icon, button, toast } from '/ui/dom.js';
 import { card } from '/ui/cover.js';
@@ -102,6 +102,7 @@ function init() {
 // ---------- данные ----------
 
 let loadedAt = 0;
+let fresh = false; // полка пришла с сервера, а не из прошлой копии
 async function load() {
   loadedAt = Date.now();
   try {
@@ -109,6 +110,7 @@ async function load() {
     const data = await res.json().catch(() => ({}));
     if (!res.ok) throw new Error(data.error || `Сервер ответил ошибкой ${res.status}.`);
     setItems(Array.isArray(data.items) ? data.items : []);
+    fresh = true;
     state.error = '';
   } catch (err) {
     // Есть сохранённая копия — оставляем её и говорим, что она не свежая.
@@ -157,6 +159,11 @@ async function edit(item, action, value) {
     return data.item;
   } catch (err) {
     haptic('error');
+    if (err.gone) {
+      setItems(state.items.filter((i) => i.id !== item.id));
+      closeSheet(sheets.details);
+      render();
+    }
     toast(err.message);
     return undefined;
   }
@@ -232,8 +239,12 @@ function syncDetails() {
   const item = state.itemId ? state.items.find((i) => i.id === state.itemId) : null;
   if (!item) {
     if (sheets.details.open) sheets.details.close();
-    // Записи из ссылки уже нет: не держим её в адресе.
-    if (state.itemId && state.loaded && loadedAt && !state.error) { state.itemId = null; saveAddress(); }
+    // Записи из ссылки уже нет. Проверяем по свежей полке: в прошлой копии новой записи ещё нет.
+    if (state.itemId && fresh) {
+      state.itemId = null;
+      saveAddress();
+      toast('Этой записи уже нет на полке');
+    }
     return;
   }
   openSheet(sheets.details, (dialog) => renderDetails(dialog, item, {
@@ -371,7 +382,7 @@ function renderHome() {
 
 /** «+1 серия» прямо на полке: самое частое, что отмечают у сериала. */
 function nextEpisode(item) {
-  if (!tg || !['series', 'anime'].includes(item.type)) return null;
+  if (!tg || !['series', 'anime'].includes(item.type) || isLastEpisode(item.meta)) return null;
   return button('card__plus', 'серия', (e) => {
     e.currentTarget.disabled = true;
     edit(item, 'progress', { next: true }).then((updated) => { if (updated === undefined) render(); });
@@ -493,7 +504,7 @@ function lookOutside() {
   if (!tg || !box) return;
   // «комедии до 2 часов» — это вопрос к полке, а не название.
   const link = /^https?:\/\/\S+$/i.test(q);
-  if (q.length < 2 || (!link && hasFilters(parseQuery(q, people())) && visibleItems().length)) return stopLooking();
+  if (q.length < 2 || !words(q).length || (!link && hasFilters(parseQuery(q, people())) && visibleItems().length)) return stopLooking();
   if (found.q === q && (found.results || found.error)) return drawFound();
   stopLooking();
   box.replaceChildren(h('h2', { class: 'outside__title' }, 'Добавить на полку'), h('p', { class: 'outside__wait' }, 'Ищу в каталогах…'));

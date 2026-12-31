@@ -734,6 +734,54 @@ function cleanShopTitle(title, host) {
   return title;
 }
 
+// ---------- Google Maps ----------
+
+const MAPS_RE = /^https?:\/\/(?:maps\.app\.goo\.gl\/|goo\.gl\/maps\/|maps\.google\.[a-z.]+\/|(?:www\.)?google\.[a-z.]+\/maps\b)/i;
+
+export function isMapsUrl(url) {
+  return MAPS_RE.test(String(url || ''));
+}
+
+/** Название и адрес места из полного адреса Google Maps: /maps/place/<название>/ или ?q=<название, адрес>. */
+export function placeFromMapsUrl(rawUrl) {
+  let u;
+  try { u = new URL(rawUrl); } catch { return null; }
+  // Из Европы короткая ссылка сначала ведёт на страницу согласия, настоящий адрес лежит в continue.
+  const next = /^consent\./i.test(u.hostname) && u.searchParams.get('continue');
+  if (next) return placeFromMapsUrl(next);
+  if (!isMapsUrl(u.href)) return null;
+  const segment = u.pathname.match(/\/maps\/(?:place|search)\/([^/@]+)/i)?.[1];
+  let text = u.searchParams.get('q') || u.searchParams.get('query') || '';
+  if (segment) {
+    try { text = decodeURIComponent(segment.replace(/\+/g, ' ')); } catch { text = ''; }
+  }
+  // Название от адреса отделяет первая запятая. Без букв это координаты («53.35,-6.26», «53°21'N»).
+  const [name, ...rest] = text.replace(/\s+/g, ' ').trim().split(/,\s*/);
+  if (!name || !/\p{L}{2,}/u.test(name)) return null;
+  return { title: name.slice(0, 150), address: rest.join(', ').slice(0, 200) || null };
+}
+
+/** Место по ссылке из Google Maps. Название берём из адреса, иначе из первой строки текста рядом со ссылкой. */
+export async function itemFromMaps(url, text = '') {
+  let place = placeFromMapsUrl(url);
+  if (!place) {
+    const hop = await fetch(url, { redirect: 'follow', headers: { 'User-Agent': PAGE_UA } }).catch(() => null);
+    place = placeFromMapsUrl(hop?.url);
+  }
+  // «Поделиться» в приложении присылает название, адрес и ссылку отдельными строками.
+  const lines = String(text || '').split('\n').map((l) => l.trim()).filter(Boolean);
+  const shared = lines[0] && lines[0].length <= 100 ? lines : [];
+  const title = place?.title || shared[0];
+  if (!title) return null;
+  const used = [title, place?.address].filter(Boolean).map((s) => s.toLowerCase());
+  const address = place?.address || (place ? null : shared[1]) || null;
+  const note = lines.filter((l) => l !== address && !used.includes(l.toLowerCase())).join('\n');
+  return {
+    type: 'place', title, meta: compact({ address, maps_url: url }), note: note || null,
+    source: `link:${canonicalLinkUrl(url).slice(0, 500)}`,
+  };
+}
+
 /** Ссылка → готовая запись (или объект с blocked: true, если сайт не отдал страницу). */
 export async function itemFromLink(env, url) {
   const imdb = url.match(/imdb\.com\/(?:[a-z]{2}\/)?title\/(tt\d+)/i);

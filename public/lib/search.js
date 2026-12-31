@@ -336,6 +336,8 @@ function rank(items, p, raw, titleOnly) {
  */
 export function searchList(items, query, { names = [], titleOnly = false, parsed = null } = {}) {
   const raw = String(query || '');
+  // «🔥» и «???» — не «показать всё», а «ничего не нашлось».
+  if (raw.trim() && !words(raw).length) return [];
   const p = parsed || (titleOnly ? emptyQuery(words(raw)) : parseQuery(raw, names));
   let res = rank(items, p, raw, titleOnly);
   if (!res.length && !titleOnly && hasFilters(p) && words(raw).length) {

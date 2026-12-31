@@ -1,9 +1,17 @@
 // Разбор даты и времени, которые человек пишет боту: «25.07 19:30», «25 июля в 19», «завтра 20:00».
 
-const MONTH_STEMS = [
-  ['янв', 'jan'], ['фев', 'feb'], ['мар', 'mar'], ['апр', 'apr'], ['мая', 'май', 'may'], ['июн', 'jun'],
-  ['июл', 'jul'], ['авг', 'aug'], ['сен', 'sep'], ['окт', 'oct'], ['ноя', 'nov'], ['дек', 'dec'],
-];
+// Слово целиком, а не его начало: «12 марта» — дата, а «12 маршалов» — нет.
+const MONTHS = [
+  'янв(?:ар[ья])?|jan(?:uary)?', 'фев(?:рал[ья])?|feb(?:ruary)?', 'март?а?|mar(?:ch)?', 'апр(?:ел[ья])?|apr(?:il)?', 'ма[йя]|may',
+  'июн[ья]?|june?', 'июл[ья]?|july?', 'авг(?:уста?)?|aug(?:ust)?', 'сен(?:т|тябр[ья])?|sep(?:t|tember)?', 'окт(?:ябр[ья])?|oct(?:ober)?',
+  'ноя(?:бр[ья])?|nov(?:ember)?', 'дек(?:абр[ья])?|dec(?:ember)?',
+].map((m) => new RegExp(`^(?:${m})$`));
+
+const START = String.raw`(?<![a-zа-я\d])`; // \b не работает с кириллицей
+const END = String.raw`(?![a-zа-я\d])`;
+const DAY_RE = new RegExp(`${START}(послезавтра|завтра|сегодня)${END}`);
+const WEEKDAY_RE = new RegExp(`${START}(понедельник|вторник|сред[уа]|четверг|пятниц[уа]|суббот[уа]|воскресень[ея]|(?:mon|tues?|wed(?:nes)?|thu(?:rs)?|fri|sat(?:ur)?|sun)(?:day)?)${END}`);
+const CINEMA_RE = /cinema|imax|omniplex|odeon|vue|cineworld|lighthouse|синема|кино|аймакс|омниплекс|одеон/;
 
 const pad = (n) => String(n).padStart(2, '0');
 const iso = (y, m, d) => `${y}-${pad(m)}-${pad(d)}`;
@@ -14,9 +22,7 @@ function validDate(y, m, d) {
 }
 
 function monthOf(word) {
-  const w = word.toLowerCase();
-  const i = MONTH_STEMS.findIndex((stems) => stems.some((s) => w.startsWith(s)));
-  return i < 0 ? 0 : i + 1;
+  return MONTHS.findIndex((re) => re.test(word.toLowerCase())) + 1;
 }
 
 /** Год для «25.07» без года: внутри периода события, иначе ближайший будущий. */
@@ -33,10 +39,11 @@ function guessYear(m, d, event, today) {
  * Текст → { date: 'YYYY-MM-DD', time: 'HH:MM' | null } или null.
  * event — meta события (date, end_date, time): помогает с годом и с «только время».
  */
-export function parseTicketDate(text, event = {}, today = new Date().toISOString().slice(0, 10)) {
+export function parseTicketDate(text, event = {}, today = dublinParts().date) {
   let s = ` ${String(text || '').toLowerCase().replace(/ё/g, 'е')} `;
   let date = null;
   let found = null;
+  let loose = false; // дата названа только словом: «завтра», «в пятницу»
 
   // 2027-07-25
   if ((found = s.match(/(\d{4})-(\d{1,2})-(\d{1,2})/)) && validDate(+found[1], +found[2], +found[3])) {
@@ -65,20 +72,21 @@ export function parseTicketDate(text, event = {}, today = new Date().toISOString
   if (date && found) s = s.replace(found[0], ' ');
   if (!date) {
     const base = new Date(`${today}T00:00:00Z`);
-    const shift = /послезавтра/.test(s) ? 2 : /завтра/.test(s) ? 1 : /сегодня/.test(s) ? 0 : null;
-    const wd = s.match(/(понедельник|вторник|сред[уа]|четверг|пятниц[уа]|суббот[уа]|воскресень[ея]|mon|tue|wed|thu|fri|sat|sun)/);
-    if (shift === null && wd) {
+    const day = s.match(DAY_RE);
+    const wd = !day && s.match(WEEKDAY_RE);
+    if (day) {
+      base.setUTCDate(base.getUTCDate() + { сегодня: 0, завтра: 1, послезавтра: 2 }[day[1]]);
+    } else if (wd) {
       const days = ['воскрес', 'понедел', 'вторн', 'сред', 'четв', 'пятн', 'суббот'];
       const en = ['sun', 'mon', 'tue', 'wed', 'thu', 'fri', 'sat'];
       let want = days.findIndex((d) => wd[1].startsWith(d));
-      if (want < 0) want = en.indexOf(wd[1]);
+      if (want < 0) want = en.indexOf(wd[1].slice(0, 3));
       base.setUTCDate(base.getUTCDate() + ((want - base.getUTCDay() + 7) % 7));
-      date = base.toISOString().slice(0, 10);
-      s = s.replace(wd[0], ' ');
     }
-    if (shift !== null) {
-      base.setUTCDate(base.getUTCDate() + shift);
+    if (day || wd) {
       date = base.toISOString().slice(0, 10);
+      loose = true;
+      s = s.replace((day || wd)[0], ' ');
     }
   }
 
@@ -94,10 +102,17 @@ export function parseTicketDate(text, event = {}, today = new Date().toISOString
     if (h <= 23 && min <= 59) time = `${pad(h)}:${pad(min)}`;
     s = s.replace(t[0], ' ');
   }
+  // «в пятницу 19»: одинокое число после дня — это час.
+  if (loose && !time && /^\s*во?\s/.test(s)) {
+    s = s.replace(/(?<!\d)(1\d|2[0-3])(?!\d)/, (h) => { time = `${h}:00`; return ' '; });
+  }
   // Что осталось после даты и времени: например, кинотеатр «Arc Cinema».
   const rest = String(text || '').trim() && s
     .replace(/(^|\s)(в|во|at|on|на|сеанс|сегодня|завтра|послезавтра)(?=\s|$)/g, ' ')
     .replace(/[\s,.;:–—-]+/g, ' ').trim();
+
+  // «Завтрак у Тиффани», «Пятница 13» — новое название, а не ответ про сеанс: рядом с днём нет ни времени, ни кинотеатра.
+  if (loose && !time && rest && !CINEMA_RE.test(rest)) return null;
 
   // Только время, а событие в один день: берём дату события.
   if (!date && time && event.date && (!event.end_date || event.end_date === event.date)) date = event.date;
@@ -114,7 +129,7 @@ export function looksLikeDate(text) {
   if (!/\d/.test(s)) return false;
   const words = s.replace(/[\d.,:/\-]+/g, ' ').split(/\s+/).filter(Boolean);
   const ok = /^(в|во|at|am|pm|утра|вечера|дня|ночи|ч|час|часов|года?|г|сегодня|завтра|послезавтра|понедельник|вторник|среду|четверг|пятницу|субботу|воскресенье)$/;
-  return words.every((w) => ok.test(w) || MONTH_STEMS.some((stems) => stems.some((st) => w.startsWith(st))));
+  return words.every((w) => ok.test(w) || monthOf(w) > 0);
 }
 
 // ---------- время по Дублину (напоминания, сводка) ----------
