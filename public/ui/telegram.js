@@ -48,7 +48,11 @@ async function request(url, init = {}) {
     throw new Error('Нет связи. Проверьте интернет и попробуйте ещё раз.');
   }
   const data = await res.json().catch(() => ({}));
-  if (!res.ok || !data.ok) throw new Error(data.error || 'Не получилось сохранить, попробуйте ещё раз.');
+  if (!res.ok || !data.ok) {
+    const err = new Error(data.error || 'Не получилось сохранить, попробуйте ещё раз.');
+    err.gone = res.status === 404 && Boolean(data.error); // записи уже нет: её убрали в боте или со второго телефона
+    throw err;
+  }
   return data;
 }
 

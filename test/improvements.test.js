@@ -84,8 +84,8 @@ test('shelf search understands filters in words', () => {
 });
 
 test('intent parsing: actions, lists, progress, year', () => {
-  assert.deepEqual(parseAction('посмотрели Дюну, 8'), { action: 'done', title: 'Дюну', rating: 8 });
-  assert.deepEqual(parseAction('Посмотрели Дюну 2'), { action: 'done', title: 'Дюну 2', rating: null });
+  assert.deepEqual(parseAction('посмотрели Дюну, 8'), { action: 'done', title: 'Дюну', rating: 8, verb: 'посмотрели' });
+  assert.deepEqual(parseAction('Посмотрели Дюну 2'), { action: 'done', title: 'Дюну 2', rating: null, verb: 'посмотрели' });
   assert.equal(parseAction('купить кофемолку'), null);
   assert.equal(parseAction('Начало'), null);
   assert.deepEqual(splitList('Дюна, Интерстеллар, Начало'), ['Дюна', 'Интерстеллар', 'Начало']);

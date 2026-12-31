@@ -190,12 +190,12 @@ test('«Найти картинку» and «Обновить» fill a blank card
   }
 });
 
-test('a collection longer than eight says what was left out', async () => {
+test('a collection longer than eight says that the rest comes next', async () => {
   const db = createTestDb();
   try {
     const many = Array.from({ length: 10 }, (_, i) => guess({ en: `Title ${i + 1}`, date: '2020' }));
     const calls = await world({ claude: seenOnShot(many) }, () => send(db, shot));
-    assert.ok(calls.some((c) => /остальные пришлите отдельно: Title 9, Title 10/.test(c.body.text || '')));
+    assert.ok(calls.some((c) => /Это первые 8, ещё 2 предложу следом/.test(c.body.text || '')));
   } finally {
     db.close();
   }

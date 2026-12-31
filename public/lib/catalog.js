@@ -216,3 +216,8 @@ export const bothWant = (item) => item.status === 'want' && wantersOf(item).leng
 
 /** Когда запись «закрыли» (для порядка на полке «Готово»). */
 export const doneAt = (item) => String(item.meta?.done_at || item.updated_at || item.created_at || '');
+
+/** Дальше отмечать нечего: в сериале один сезон, и последняя серия уже отмечена. */
+export function isLastEpisode(meta, episode = meta?.progress?.episode || 0) {
+  return meta?.seasons === 1 && meta.episodes > 0 && episode >= meta.episodes;
+}

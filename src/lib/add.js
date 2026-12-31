@@ -3,7 +3,7 @@ import {
   searchTmdb, tmdbDetails, searchBooks, bookDetails, searchSteam, steamDetails, itemFromLink,
 } from './sources.js';
 import { TYPES, insertItem, canWatch, parseMeta, updateItem } from './items.js';
-import { splitType, splitYear } from './intent.js';
+import { splitType, splitYear, splitTailType, nominative } from './intent.js';
 import { trimTo } from './telegram.js';
 
 export const normTitle = (s) => String(s || '').toLowerCase().replace(/ё/g, 'е').replace(/[^\p{L}\p{N}]+/gu, ' ').trim();
@@ -55,6 +55,27 @@ async function searchAnime(env, query, limit, year = null) {
   return byScore(list, { titles: [normTitle(query)], year, type: 'anime' }).slice(0, limit);
 }
 
+/**
+ * Весь текст — уже название из каталога: «Игра престолов» (а не игра «престолов»), «Карты, деньги, два ствола»
+ * (а не список из трёх), «Там, где живут чудовища» (а не описание). Начало названия тоже годится.
+ */
+export async function isKnownTitle(env, text) {
+  const want = normTitle(text);
+  if (want.length < 3) return false;
+  const found = await searchTmdb(env, trimTo(text, 200), null, 10);
+  return found.some((c) => [c.title, c.original_title].some((t) => t && `${normTitle(t)} `.startsWith(`${want} `)));
+}
+
+/** Тип в начале или конце запроса. «Игра престолов» и «Книга джунглей» — названия целиком, а не подсказка типа. */
+export async function readType(env, text) {
+  const hit = splitType(text);
+  if (!hit.forced || !hit.query) return hit;
+  const plain = /^\p{L}+\s+[^\s:—-]/u.test(text); // «игра: Портал» — точно подсказка
+  if (plain && NAME_TYPES.has(hit.forced) && await isKnownTitle(env, text)) return { forced: null, query: text };
+  return hit;
+}
+const NAME_TYPES = new Set(['movie', 'series', 'anime', 'book', 'game']);
+
 /** Название → варианты из TMDB, Google Books и Steam. forced — тип, если он известен. */
 export async function findCandidates(env, query, forced, year = null) {
   let candidates = [];
@@ -91,7 +112,7 @@ export async function catalogDetails(env, c) {
   return null;
 }
 
-const sourceOf = (c) => ({ tmdb: `tmdb:${c.media}:${c.id}`, book: `gbooks:${c.id}`, steam: `steam:${c.id}` })[c.kind];
+export const sourceOf = (c) => ({ tmdb: `tmdb:${c.media}:${c.id}`, book: `gbooks:${c.id}`, steam: `steam:${c.id}` })[c.kind];
 
 /** Каталог нашёл вариант, а подробности не отдал: берём что есть. Источник сохраняем, чтобы «Обновить» дозаполнило. */
 export function candidateData(c) {
@@ -232,11 +253,18 @@ export async function searchToAdd(env, db, text) {
     const host = new URL(q).hostname.replace(/^www\./, '');
     return [{ kind: 'link', type: 'other', title: `Добавить по ссылке с ${host}`, pick: { kind: 'link', url: q } }];
   }
-  let { forced, query } = splitType(q);
+  let { forced, query } = await readType(env, q);
   if (!query) [forced, query] = [null, q]; // «Игра» может быть и названием
   const { title, year } = splitYear(query);
   let found = year ? await findCandidates(env, title, forced, year) : [];
   if (!found.length) found = await findCandidates(env, query, forced);
+  // «Дюну», «Тьма сериал»: пробуем именительный падеж и тип в конце.
+  if (!found.length && nominative(query)) found = await findCandidates(env, nominative(query), forced);
+  const tail = !found.length && !forced && splitTailType(query);
+  if (tail) {
+    found = await findCandidates(env, tail.query, tail.forced);
+    if (found.length) ({ forced, query } = tail);
+  }
 
   const sources = found.map(sourceOf).filter(Boolean);
   const { results } = sources.length

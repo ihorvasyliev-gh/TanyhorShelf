@@ -5,7 +5,7 @@
 import { authorize, json } from '../../src/lib/webapp.js';
 import { allowedUsers, trimTo } from '../../src/lib/telegram.js';
 import {
-  TYPES, STATUSES, getItem, updateItem, removeItem, restoreItem, ratingFields, statusFields, toggleWantFields, progressFields,
+  TYPES, STATUSES, getItem, updateItem, changeItem, removeItem, restoreItem, ratingFields, statusFields, toggleWantFields, progressFields,
   ticketFields, parseMeta,
 } from '../../src/lib/items.js';
 import { ensurePicture } from '../../src/lib/pictures.js';
@@ -34,32 +34,33 @@ export async function onRequestPost({ request, env, waitUntil }) {
   const item = Number.isInteger(id) && id > 0 ? await getItem(env.DB, id) : null;
   if (!item) return json({ ok: false, error: 'Этой записи на полке уже нет.' }, 404);
 
-  let fields = null;
-  if (action === 'status' && STATUSES.includes(body.value)) fields = statusFields(item, body.value);
+  let fields = null; // или функция (item) → поля, если правка зависит от того, что уже записано
+  if (action === 'status' && STATUSES.includes(body.value)) fields = (it) => statusFields(it, body.value);
   else if (action === 'type' && TYPES[body.value]) fields = { type: body.value };
   else if (action === 'rate') {
     const n = body.value == null ? null : Number(body.value);
     if (n != null && !(n >= 1 && n <= 10)) return json({ ok: false, error: 'Оценка от 1 до 10.' }, 400);
-    fields = ratingFields(item, name, n);
+    fields = (it) => ratingFields(it, name, n);
   } else if (action === 'note') {
     const note = String(body.value ?? '').trim();
     fields = { note: note ? trimTo(note, 500) : null };
-  } else if (action === 'want') fields = toggleWantFields(item, name);
+  } else if (action === 'want') fields = (it) => toggleWantFields(it, name);
   else if (action === 'progress') {
     const v = body.value || {};
-    fields = progressFields(item, v.next ? { next: true } : {
+    fields = (it) => progressFields(it, v.next ? { next: true } : {
       season: Number(v.season) || undefined, episode: Number(v.episode) || undefined,
       page: Number(v.page) || undefined, percent: v.percent != null ? Number(v.percent) : undefined,
     });
   } else if (action === 'ticket') {
     const v = body.value;
     if (v && !validTicket(v)) return json({ ok: false, error: 'Проверьте дату и время билета.' }, 400);
-    fields = ticketFields(item, v ? { date: v.date, time: v.time || null, venue: trimTo(String(v.venue || '').trim(), 60) } : null);
+    fields = (it) => ticketFields(it, v ? { date: v.date, time: v.time || null, venue: trimTo(String(v.venue || '').trim(), 60) } : null);
   } else if (action === 'delete') {
     return json({ ok: true, deleted: id, undo: await removeItem(env.DB, item) });
   }
   if (!fields) return json({ ok: false, error: 'Непонятное действие.' }, 400);
-  const updated = await updateItem(env.DB, id, fields);
+  const updated = typeof fields === 'function' ? await changeItem(env.DB, item, fields) : await updateItem(env.DB, id, fields);
+  if (!updated) return json({ ok: false, error: 'Этой записи на полке уже нет.' }, 404);
   return json({ ok: true, item: out(updated), name });
 }
 

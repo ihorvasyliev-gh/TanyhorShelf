@@ -1,6 +1,6 @@
 // Работа с таблицей items и оформление карточек для бота.
 import { esc, trimTo, button } from './telegram.js';
-import { searchList, wantersOf } from '../../public/lib/search.js';
+import { searchList, wantersOf, norm } from '../../public/lib/search.js';
 import { facts, whenText, shortDate, today, cleanDescription } from '../../public/lib/catalog.js';
 import { googleCalendarUrl } from '../../public/lib/calendar.js';
 
@@ -167,6 +167,9 @@ export async function insertItem(db, data, user) {
   if (data.source) {
     const existing = await db.prepare('SELECT * FROM items WHERE source = ?').bind(data.source).first();
     if (existing) return { item: existing, duplicate: true };
+  } else {
+    const twin = await findTwin(db, data);
+    if (twin) return { item: twin, duplicate: true };
   }
   const row = {
     type: TYPES[data.type] ? data.type : 'other',
@@ -185,22 +188,57 @@ export async function insertItem(db, data, user) {
     added_by_tg: user.id,
   };
   const item = await db
-    .prepare(`INSERT INTO items (${COLS.join(', ')}) VALUES (${COLS.map(() => '?').join(', ')}) RETURNING *`)
+    .prepare(`INSERT INTO items (${COLS.join(', ')}) VALUES (${COLS.map(() => '?').join(', ')}) ON CONFLICT DO NOTHING RETURNING *`)
     .bind(...COLS.map((c) => row[c]))
     .first();
-  return { item, duplicate: false };
+  if (item) return { item, duplicate: false };
+  // Пока мы искали, такую же запись успели добавить (двойной тап или второй человек).
+  return { item: await db.prepare('SELECT * FROM items WHERE source = ?').bind(data.source).first(), duplicate: true };
+}
+
+/**
+ * Запись «как есть» без источника, которая уже лежит на полке: тот же тип и название.
+ * Купленное и посмотренное не считаем: «купить кофе» можно и второй раз.
+ */
+export async function findTwin(db, data) {
+  const title = norm(data.title);
+  if (!title) return null;
+  const { results } = await db.prepare("SELECT * FROM items WHERE type = ? AND source IS NULL AND status <> 'done'").bind(TYPES[data.type] ? data.type : 'other').all();
+  const m = data.meta || {};
+  const differs = (a, b) => a && b && a !== b;
+  return results.find((it) => {
+    if (norm(it.title) !== title || differs(it.year, data.year) || differs(it.url, data.url)) return false;
+    const im = parseMeta(it.meta);
+    return !differs(im.date, m.date) && !differs(norm(im.city), norm(m.city)) && !differs(im.author, m.author);
+  }) || null;
 }
 
 export function getItem(db, id) {
   return db.prepare('SELECT * FROM items WHERE id = ?').bind(id).first();
 }
 
-export function updateItem(db, id, fields) {
+export function updateItem(db, id, fields, { ifMeta } = {}) {
   const keys = Object.keys(fields);
+  const guard = ifMeta === undefined ? [] : [ifMeta];
   return db
-    .prepare(`UPDATE items SET ${keys.map((k) => `${k} = ?`).join(', ')}, updated_at = strftime('%Y-%m-%dT%H:%M:%SZ','now') WHERE id = ? RETURNING *`)
-    .bind(...keys.map((k) => fields[k]), id)
+    .prepare(`UPDATE items SET ${keys.map((k) => `${k} = ?`).join(', ')}, updated_at = strftime('%Y-%m-%dT%H:%M:%SZ','now') WHERE id = ?${guard.length ? ' AND meta IS ?' : ''} RETURNING *`)
+    .bind(...keys.map((k) => fields[k]), id, ...guard)
     .first();
+}
+
+/**
+ * Правка, которая зависит от того, что уже записано (оценки, серия, «тоже хочу»): change(item) → поля.
+ * Если запись успели поменять (двое ставят оценку разом, быстрые тапы «➕ Серия»), считаем заново от свежей.
+ * null — записи больше нет.
+ */
+export async function changeItem(db, item, change) {
+  let cur = item;
+  for (let i = 0; cur && i < 6; i++) {
+    const updated = await updateItem(db, cur.id, change(cur), { ifMeta: cur.meta ?? null });
+    if (updated) return updated;
+    cur = await getItem(db, cur.id);
+  }
+  return cur && updateItem(db, cur.id, change(cur));
 }
 
 export function deleteItem(db, id) {
@@ -339,26 +377,55 @@ export function updatePending(db, id, payload) {
   return db.prepare('UPDATE pending SET payload = ? WHERE id = ?').bind(JSON.stringify(payload), id).run();
 }
 
+/**
+ * Забрать выбор себе: кнопку часто нажимают дважды, а Telegram присылает нажатия одновременно.
+ * Первому — { pending }, остальным — { pending: null, taken: true }; taken: false — выбор уже устарел.
+ */
+export async function claimPending(db, id) {
+  const row = await db
+    .prepare("UPDATE pending SET payload = json_set(payload, '$.taken', 1) WHERE id = ? AND json_extract(payload, '$.taken') IS NULL RETURNING payload")
+    .bind(id).first();
+  if (row) return { pending: JSON.parse(row.payload), taken: false };
+  return { pending: null, taken: Boolean(await loadPending(db, id)) };
+}
+
+/** Не получилось: пусть кнопку можно будет нажать ещё раз. */
+export function releasePending(db, id) {
+  return db.prepare("UPDATE pending SET payload = json_remove(payload, '$.taken') WHERE id = ?").bind(id).run();
+}
+
+/** Галочка в списке. Меняем только её: две строки часто снимают почти одновременно. Возвращает весь список или null. */
+export async function toggleListRow(db, id, i) {
+  const at = `$.list[${Number(i)}].on`;
+  const row = await db
+    .prepare(`UPDATE pending SET payload = json_set(payload, ?, json(CASE WHEN json_extract(payload, ?) THEN 'false' ELSE 'true' END))
+      WHERE id = ? AND json_extract(payload, '$.taken') IS NULL AND json_extract(payload, ?) IS NOT NULL RETURNING payload`)
+    .bind(at, at, id, at).first();
+  return row ? JSON.parse(row.payload).list : null;
+}
+
 export function deletePending(db, id) {
   return db.prepare('DELETE FROM pending WHERE id = ?').bind(id).run();
 }
 
-/** Последний вопрос «на какую дату билеты» в этом чате за полчаса. */
-export async function findTicketQuestion(db, chatId) {
+/** Последний вопрос бота в этом чате, на который ждём ответ обычным сообщением: key — первое поле его записи. */
+async function findQuestion(db, chatId, key, minutes) {
   const row = await db.prepare(
-    `SELECT id, payload FROM pending WHERE chat_id = ? AND payload LIKE '{"ticket":%'
-     AND created_at > strftime('%Y-%m-%dT%H:%M:%SZ','now','-30 minutes') ORDER BY id DESC LIMIT 1`,
-  ).bind(chatId).first();
+    `SELECT id, payload FROM pending WHERE chat_id = ? AND payload LIKE ?
+     AND created_at > strftime('%Y-%m-%dT%H:%M:%SZ','now',?) ORDER BY id DESC LIMIT 1`,
+  ).bind(chatId, `{"${key}":%`, `-${minutes} minutes`).first();
   return row ? { id: row.id, ...JSON.parse(row.payload) } : null;
 }
 
-/** Последний вопрос «пришлите ссылку, где смотреть» в этом чате за 10 минут. */
-export async function findWatchQuestion(db, chatId) {
-  const row = await db.prepare(
-    `SELECT id, payload FROM pending WHERE chat_id = ? AND payload LIKE '{"watchFor":%'
-     AND created_at > strftime('%Y-%m-%dT%H:%M:%SZ','now','-10 minutes') ORDER BY id DESC LIMIT 1`,
-  ).bind(chatId).first();
-  return row ? { id: row.id, ...JSON.parse(row.payload) } : null;
+/** «На какую дату билеты» — за полчаса. */
+export const findTicketQuestion = (db, chatId) => findQuestion(db, chatId, 'ticket', 30);
+/** «Пришлите ссылку, где смотреть» — за 10 минут. */
+export const findWatchQuestion = (db, chatId) => findQuestion(db, chatId, 'watchFor', 10);
+/** «Как вам? Ваша оценка от 1 до 10» — за 10 минут. */
+export const findRateQuestion = (db, chatId) => findQuestion(db, chatId, 'rateFor', 10);
+
+export function clearRateQuestions(db, chatId) {
+  return db.prepare("DELETE FROM pending WHERE chat_id = ? AND payload LIKE '{\"rateFor\":%'").bind(chatId).run();
 }
 
 export async function loadPending(db, id) {

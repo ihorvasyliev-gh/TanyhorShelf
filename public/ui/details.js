@@ -1,6 +1,6 @@
 // Открытая карточка: что это, где посмотреть, билеты; внутри Telegram ещё и правка.
 import {
-  TYPES, WATCH_TYPES, statusText, facts, ratings, shortDate, whenText, stubDate, cleanDescription, progressText, isPast,
+  TYPES, WATCH_TYPES, statusText, facts, ratings, shortDate, whenText, stubDate, cleanDescription, progressText, isPast, isLastEpisode,
 } from '../lib/catalog.js';
 import { wantersOf } from '../lib/search.js';
 import { googleCalendarUrl } from '../lib/calendar.js';
@@ -15,6 +15,11 @@ export function renderDetails(dialog, item, ctx) {
   const body = dialog.querySelector('.sheet__body');
   // Что было раскрыто, остаётся раскрытым, когда запись обновилась после правки.
   const same = dialog.dataset.item === String(item.id);
+  // Полка обновилась, а эта запись прежняя: перерисовывать нечего.
+  const version = JSON.stringify([item, ctx.me, ctx.names, canEdit]);
+  if (same && dialog.open && versions.get(dialog) === version) return;
+  versions.set(dialog, version);
+  const drafts = same && dialog.open ? takeDrafts(body) : [];
   const opened = same ? [...body.querySelectorAll('details[open]')].map((d) => d.dataset.part) : [];
   dialog.dataset.item = String(item.id);
   dialog.setAttribute('aria-label', item.title);
@@ -42,6 +47,42 @@ export function renderDetails(dialog, item, ctx) {
   for (const part of opened) {
     const d = body.querySelector(`details[data-part="${part}"]`);
     if (d) d.open = true;
+  }
+  putDrafts(body, drafts);
+}
+
+const versions = new WeakMap();
+
+// ---------- недописанное ----------
+// Карточка перерисовывается после каждой правки. То, что человек набрал и не сохранил, остаётся в полях.
+
+/** Пометить поле: key — чтобы найти его после перерисовки, data-was — что в нём было сохранено. */
+function draft(field, key) {
+  field.dataset.draft = key;
+  field.dataset.was = field.value;
+  return field;
+}
+
+function takeDrafts(body) {
+  return [...body.querySelectorAll('[data-draft]')]
+    .filter((f) => f.value !== f.dataset.was || f === document.activeElement)
+    .map((f) => ({
+      key: f.dataset.draft, value: f.value, typed: f.value !== f.dataset.was, focused: f === document.activeElement,
+      at: f.type === 'date' || f.type === 'time' ? null : [f.selectionStart, f.selectionEnd],
+    }));
+}
+
+function putDrafts(body, drafts) {
+  for (const { key, value, typed, focused, at } of drafts) {
+    const field = body.querySelector(`[data-draft="${key}"]`);
+    if (!field) continue;
+    if (typed) {
+      field.value = value;
+      field.dispatchEvent(new Event('input'));
+    }
+    if (!focused) continue;
+    field.focus({ preventScroll: true });
+    if (at) field.setSelectionRange(...at);
   }
 }
 
@@ -100,20 +141,10 @@ function scores(item, { names, me, edit, canEdit }) {
 
 function progress(item, m, { edit }) {
   const p = m.progress || {};
-  if (item.type === 'series' || item.type === 'anime') {
-    const season = p.season || 1;
-    const episode = p.episode || 0;
-    const step = (label, value, min, set) => h('div', { class: 'step' },
-      h('span', { class: 'step__label' }, label),
-      h('button', { type: 'button', 'aria-label': `${label}: меньше`, disabled: value <= min, onclick: () => set(value - 1) }, icon('minus', 18)),
-      h('b', {}, String(value)),
-      h('button', { type: 'button', 'aria-label': `${label}: больше`, onclick: () => set(value + 1) }, icon('plus', 18)));
-    return h('section', { class: 'steps', 'aria-label': 'Где остановились' },
-      step('Сезон', season, 1, (v) => edit(item, 'progress', { season: v, episode: 1 })),
-      step('Серия', episode, 1, (v) => edit(item, 'progress', { season, episode: v })));
-  }
+  if (item.type === 'series' || item.type === 'anime') return episodes(item, m, edit);
   if (item.type === 'book') {
     const input = h('input', { class: 'input input--short', inputMode: 'numeric', value: p.page ? String(p.page) : '', placeholder: '0', 'aria-label': 'Страница' });
+    draft(input, 'page');
     input.addEventListener('change', () => {
       const n = Number(input.value.replace(/\D/g, ''));
       if (n > 0 && n !== p.page) edit(item, 'progress', { page: n });
@@ -121,6 +152,53 @@ function progress(item, m, { edit }) {
     return h('label', { class: 'steps steps--page' }, 'Остановились на странице', input, m.pages ? `из ${m.pages}` : '');
   }
   return null;
+}
+
+const stepping = new Map(); // id записи → сезон и серия, которые ещё сохраняются
+
+/** Сезон и серия: число меняется сразу. Быстрые тапы копятся и уходят одним запросом, как только вернулся прошлый. */
+function episodes(item, m, edit) {
+  const saved = { season: m.progress?.season || 1, episode: m.progress?.episode || 0 };
+  const s = stepping.get(item.id) || { ...saved };
+  s.saved = saved;
+  const box = h('section', { class: 'steps', 'aria-label': 'Где остановились' });
+  const step = (label, value, last, set) => {
+    const [less, more] = [-1, 1].map((d) => h('button', {
+      type: 'button', 'aria-label': `${label}: ${d < 0 ? 'меньше' : 'больше'}`, disabled: d < 0 ? value() <= 1 : last(), onclick: () => save(set(value() + d)),
+    }, icon(d < 0 ? 'minus' : 'plus', 18)));
+    const number = h('b', {}, String(value()));
+    box.append(h('div', { class: 'step' }, h('span', { class: 'step__label' }, label), less, number, more));
+    return () => {
+      number.textContent = String(value());
+      less.disabled = value() <= 1;
+      more.disabled = last();
+    };
+  };
+  const redraw = [
+    step('Сезон', () => s.season, () => false, (season) => ({ season, episode: 1 })),
+    step('Серия', () => s.episode, () => isLastEpisode(m, s.episode), (episode) => ({ episode })),
+  ];
+  // Карточка могла перерисоваться, пока шёл запрос: показываем в той, что на экране.
+  s.show = () => redraw.forEach((f) => f());
+
+  async function save(next) {
+    Object.assign(s, next);
+    s.show();
+    if (stepping.has(item.id)) return;
+    stepping.set(item.id, s);
+    let sent;
+    let res;
+    do {
+      sent = { season: s.season, episode: s.episode };
+      res = await edit(item, 'progress', sent);
+    } while (res && (sent.season !== s.season || sent.episode !== s.episode));
+    stepping.delete(item.id);
+    if (res === undefined) {
+      Object.assign(s, s.saved);
+      s.show();
+    }
+  }
+  return box;
 }
 
 // ---------- билет ----------
@@ -143,6 +221,9 @@ function ticketForm(item, m, edit, label) {
   const date = h('input', { class: 'input', type: 'date', value: m.ticket_date || (m.date && (!m.end_date || m.end_date === m.date) ? m.date : ''), required: true });
   const time = h('input', { class: 'input', type: 'time', value: m.ticket_time || (/^\d{2}:\d{2}$/.test(m.time || '') ? m.time : '') });
   const venue = h('input', { class: 'input', value: m.venue || '', maxLength: 60, placeholder: item.type === 'event' ? 'Площадка' : 'Кинотеатр' });
+  draft(date, 'date');
+  draft(time, 'time');
+  draft(venue, 'venue');
   return h('details', { class: 'fold', 'data-part': 'ticket' },
     h('summary', {}, icon('ticket', 18), label),
     h('form', {
@@ -212,6 +293,7 @@ function about(item, m) {
 function note(item, { edit, canEdit }) {
   if (!canEdit) return item.note ? h('blockquote', { class: 'item__note' }, item.note) : null;
   const field = h('textarea', { class: 'input', rows: 1, maxLength: 500, placeholder: 'Заметка', 'aria-label': 'Заметка', value: item.note || '' });
+  draft(field, 'note');
   const save = button('btn btn--main', 'Сохранить', () => edit(item, 'note', field.value));
   const foot = h('div', { class: 'form__foot', hidden: true }, save);
   const fit = () => { field.style.height = 'auto'; field.style.height = `${field.scrollHeight + 2}px`; };

@@ -4,11 +4,14 @@ export function tgApiBase(env) {
   return (env.TELEGRAM_API || 'https://api.telegram.org').replace(/\/$/, '');
 }
 
+const LONE_SURROGATE_RE = /[\ud800-\udbff](?![\udc00-\udfff])|(?<![\ud800-\udbff])[\udc00-\udfff]/g;
+
 export async function tg(env, method, body) {
   const res = await fetch(`${tgApiBase(env)}/bot${env.TELEGRAM_BOT_TOKEN}/${method}`, {
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify(body),
+    // Половинка эмодзи на месте обрезки — и Telegram отклонит всё сообщение, поэтому такие убираем.
+    body: JSON.stringify(body, (k, v) => (typeof v === 'string' ? v.replace(LONE_SURROGATE_RE, '') : v)),
   });
   const data = await res.json().catch(() => ({ ok: false, description: `HTTP ${res.status}` }));
   if (!data.ok) console.log(`telegram ${method} failed: ${data.description}`);
@@ -41,7 +44,9 @@ export function esc(text) {
 
 export function trimTo(text, max) {
   const s = String(text ?? '');
-  return s.length > max ? `${s.slice(0, max - 1).trimEnd()}…` : s;
+  if (s.length <= max) return s;
+  // Эмодзи занимает два символа: половинку Telegram не принимает.
+  return `${s.slice(0, max - 1).replace(/[\uD800-\uDBFF]$/, '').trimEnd()}…`;
 }
 
 export function button(text, data) {

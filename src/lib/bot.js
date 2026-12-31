@@ -3,7 +3,7 @@ import { tg, allowedUsers, esc, button, trimTo } from './telegram.js';
 import {
   tmdbDetails, bookDetails, itemFromLink, fetchPage, steamDetails, epicSearchUrl,
   parseYouTubeUrl, youtubeDetails, youtubeBestThumb, isTikTokUrl, tiktokOembed, canonicalLinkUrl, isBlockedPage,
-  tmdbRecommendations,
+  tmdbRecommendations, isMapsUrl, itemFromMaps,
 } from './sources.js';
 import {
   recognizeImage, recognizeText, guessWithWebSearch, searchEvents, searchPlaces, searchProducts, lookupUrlWithClaude,
@@ -12,18 +12,21 @@ import {
 import {
   TYPES, STATUSES, statusLabel, insertItem, getItem, updateItem, deleteItem, removeItem, restoreItem, listItems,
   wantTypeCounts, typeCounts, currentItems, pickRandomWant, allItems,
+  changeItem, claimPending, releasePending, toggleListRow, findRateQuestion, clearRateQuestions, findTwin,
   savePending, loadPending, fitCardText, cardKeyboard, toolsRow, openButton, shortLine, formatDate, eventLine,
   parseMeta, ticketLine, updatePending, deletePending, findTicketQuestion, upcomingTickets,
   canWatch, findWatchQuestion, ratingFields, statusFields, toggleWantFields, progressFields, ticketFields,
   progressText, ratingsOf,
 } from './items.js';
-import { whenText, today as dublinToday } from '../../public/lib/catalog.js';
-import { searchList, parseQuery, sameTitle, titleContains, wantersOf } from '../../public/lib/search.js';
+import { whenText, today as dublinToday, isLastEpisode } from '../../public/lib/catalog.js';
+import { searchList, parseQuery, sameTitle, titleContains, wantersOf, words } from '../../public/lib/search.js';
 import {
-  parseAction, isShelfQuestion, endsWithQuestion, splitList, parseProgress, parseEdit, splitYear, parsePickCommand, splitType,
+  parseAction, isShelfQuestion, endsWithQuestion, parseList, splitPair, parseProgress, parseEdit, splitYear, parsePickCommand,
+  parseRating, parseCardReply, stripRequest, smallTalk, nominative, bareTitle, splitTailType,
 } from './intent.js';
 import {
   findCandidates, catalogDetails, candidateData, normTitle, findForGuess, bestMatch, isBare, detailsForBare, applyFresh,
+  isKnownTitle, readType, sourceOf,
 } from './add.js';
 import { parseTicketDate, looksLikeDate } from './dates.js';
 import { MENU_REPLY_KEYBOARD } from './setup.js';
@@ -50,8 +53,11 @@ const looksLikeDescription = (text) => DESCRIPTION_RE.test(text) || text.split(/
 // Концерты, театр и т.п. и места поесть ищутся в интернете (даты, адреса), а не в TMDB.
 const LEAD = String.raw`^(?:(?:хочу|хотим|сходить|сходим|пойти|пойдём|пойдем|где|куда)\s+(?:бы\s+)?(?:(?:на|в|во)\s+)?)?`;
 const END = String.raw`(?=[\s:,.!?—-]|$)`; // \b не работает с кириллицей
-const EVENT_RE = new RegExp(`${LEAD}(концерт|театр|спектакл|мюзикл|стендап|stand-?up|выставк|фестивал|опер[аеуы]${END}|балет|событи|ивент|concert|gig${END})`, 'i');
+const EVENT_RE = new RegExp(`${LEAD}(концерт(?:а|ы|ов)?${END}|театр(?:а|е|ы|ов)?${END}|спектакл|мюзикл|стендап|stand-?up|выставк|фестивал|опер[аеуы]${END}|балет|событи|ивент|concert|gig${END})`, 'i');
 const PLACE_RE = new RegExp(`${LEAD}(ресторан|кафе${END}|бар(?:ы|е)?${END}|паб${END}|кофейн|пекарн|поесть|покушать|пожрать|пообедать|поужинать|позавтракать|бранч|restaurant|cafe${END})`, 'i');
+
+/** Событие или место, которое ищем в интернете. Одно слово («Концерт») — скорее название фильма. */
+const liveKind = (text) => (words(text).length < 2 ? null : EVENT_RE.test(text) ? 'event' : PLACE_RE.test(text) ? 'place' : null);
 
 // «мстители доктор дум в арк синема», «сходим в кино на Дюну»: это поход в кино, а не часть названия.
 const CINEMA_WORDS = String.raw`(?:синем[аеуы]|cinema|кинотеатр\p{L}*|кино|imax|аймакс\p{L}*|omniplex|омниплекс\p{L}*|odeon|одеон\p{L}*|vue|cineworld|синеворлд\p{L}*|lighthouse|лайтхаус\p{L}*|gate|гейт\p{L}*)`;
@@ -79,9 +85,13 @@ function venueName(text) {
 
 /** Текст → { query, venue } если это поход в кино, иначе null. */
 function cinemaIntent(text) {
-  if (CINEMA_HEAD_RE.test(text)) return { query: text.replace(CINEMA_HEAD_RE, '').trim(), venue: '' };
+  if (CINEMA_HEAD_RE.test(text)) return { query: text.replace(CINEMA_HEAD_RE, '').replace(/^[?!.\s]+$/, '').trim(), venue: '' };
   const tail = text.match(CINEMA_TAIL_RE);
-  if (tail && tail.index > 0) return { query: text.slice(0, tail.index).trim(), venue: venueName(tail[1]) };
+  if (tail && tail.index > 0) {
+    // «идём в кино» — фильм не назван.
+    const query = text.slice(0, tail.index).replace(/^(?:(?:хочу|хотим|давай(?:те)?|сходить|сходим|пойти|пойдём|пойдем|идём|идем|билеты|купили|взяли)(?:\s+|$))+/iu, '').trim();
+    return { query, venue: venueName(tail[1]) };
+  }
   return null;
 }
 
@@ -92,7 +102,15 @@ const LIST_TYPES = {
   покупки: 'purchase', покупка: 'purchase',
   события: 'event', событие: 'event', концерты: 'event', места: 'place', рестораны: 'place',
   другое: 'other',
+  фильмов: 'movie', сериалов: 'series', книг: 'book', игр: 'game', покупок: 'purchase', событий: 'event', концертов: 'event',
+  мест: 'place', ресторанов: 'place',
 };
+
+/** Слово после «список»: «книг» → 'book', ничего или «всё» → 'all', незнакомое → null. */
+function listType(word) {
+  const w = String(word || '').trim().toLowerCase().replace(/[?!.]+$/, '');
+  return !w || /^вс[её]$/.test(w) ? 'all' : LIST_TYPES[w] || (TYPES[w] ? w : null);
+}
 
 const MENU_TYPES = ['movie', 'series', 'anime', 'book', 'game', 'video', 'purchase', 'event', 'place', 'other'];
 const PAGE = 8;
@@ -138,7 +156,19 @@ function say(ctx, chatId, html, extra = {}) {
 
 // ---------- сообщения ----------
 
+// Всё, что человек прислал сам. Остальное — служебное: закрепили сообщение, кто-то вошёл в группу, сменили картинку чата.
+const CONTENT = ['text', 'caption', 'photo', 'document', 'voice', 'audio', 'video', 'animation', 'video_note', 'sticker', 'location', 'venue', 'contact', 'poll', 'dice', 'story', 'paid_media'];
+
+/** Картинка из сообщения: фото, картинка файлом или кадр присланного видео. */
+function pictureOf(msg) {
+  if (msg.photo?.length) return msg.photo[msg.photo.length - 1].file_id;
+  if (/^image\//.test(msg.document?.mime_type || '')) return msg.document.file_id;
+  const clip = msg.video || msg.animation || msg.video_note || (/^video\//.test(msg.document?.mime_type || '') ? msg.document : null);
+  return clip?.thumbnail?.file_id || null;
+}
+
 async function onMessage(msg, ctx) {
+  if (!CONTENT.some((k) => msg[k])) return null;
   const chatId = msg.chat.id;
   const user = userOf(msg.from, ctx);
   const text = (msg.text || msg.caption || '').trim();
@@ -179,8 +209,10 @@ async function onMessage(msg, ctx) {
   const pickCmd = parsePickCommand(text);
   if (pickCmd) return onPickCommand(ctx, chatId, user, pickCmd);
 
-  const listCmd = text.match(/^(?:\/list(?:@\w+)?|список)\s*(.*)$/i);
-  if (listCmd) return sendList(ctx, chatId, listCmd[1].trim().toLowerCase());
+  // «Список Шиндлера» — это фильм, а «список книг» — просьба показать.
+  const listCmd = text.match(/^(?:\/list(?:@\w+)?|список)(?:\s+(.*))?$/i);
+  if (listCmd) listCmd[1] = listType(listCmd[1]);
+  if (listCmd && (text.startsWith('/') || listCmd[1])) return sendList(ctx, chatId, listCmd[1] || 'all');
 
   const openCmd = text.match(/^\/i_?(\d+)(?:@\w+)?$/i);
   if (openCmd) {
@@ -190,8 +222,12 @@ async function onMessage(msg, ctx) {
 
   // Ответ на карточку: заметка, оценка, прогресс или правка.
   const repliedId = itemIdFromMarkup(msg.reply_to_message?.reply_markup);
-  if (repliedId && msg.photo?.length) return onPhotoForCard(ctx, chatId, repliedId, msg.photo[msg.photo.length - 1].file_id);
+  const image = pictureOf(msg);
+  if (repliedId && image && !msg.video) return onPhotoForCard(ctx, chatId, repliedId, image);
   const hidden = text.match(URL_RE) ? null : hiddenLink(msg);
+  // «спасибо», «👍» под карточкой — не заметка.
+  const thanks = repliedId && text && !/^[-—]$/.test(text) && (smallTalk(text) || (words(text).length ? null : 'ok'));
+  if (thanks) return answerTalk(ctx, msg, thanks === 'hello' ? 'ok' : thanks);
   if (repliedId && text) return onReplyToCard(ctx, chatId, repliedId, text, hidden, user);
 
   // Ответ на вопрос «пришлите ссылку, где смотреть».
@@ -211,7 +247,7 @@ async function onMessage(msg, ctx) {
     const q = await findTicketQuestion(ctx.db, chatId);
     if (q) {
       const item = await getItem(ctx.db, q.ticket);
-      const when = item && parseTicketDate(text, parseMeta(item.meta));
+      const when = item && parseTicketDate(text, parseMeta(item.meta), dublinToday());
       if (when) {
         await deletePending(ctx.db, q.id);
         if (q.msgId) await tg(ctx.env, 'deleteMessage', { chat_id: chatId, message_id: q.msgId });
@@ -223,43 +259,91 @@ async function onMessage(msg, ctx) {
     }
   }
 
-  if (text && !text.startsWith('/') || msg.photo || msg.document) ack(ctx, msg);
+  // Ответ на «Как вам? Ваша оценка от 1 до 10», написанный обычным сообщением.
+  const rating = parseRating(text);
+  const asked = rating ? await findRateQuestion(ctx.db, chatId) : null;
+  const rated = asked && await getItem(ctx.db, asked.rateFor);
+  if (rated) {
+    await rateItem(ctx, chatId, user, rated, rating);
+    return asked.msgId ? editButtons(ctx, { chat: msg.chat, message_id: asked.msgId }, keyboardFor(ctx, chatId, await getItem(ctx.db, rated.id))) : null;
+  }
 
-  const image = msg.photo?.length
-    ? msg.photo[msg.photo.length - 1].file_id
-    : (msg.document && /^image\//.test(msg.document.mime_type || '') ? msg.document.file_id : null);
-  if (image) return onImage(ctx, chatId, user, image, text);
+  const talk = smallTalk(text);
+  if (talk) return answerTalk(ctx, msg, talk);
 
-  if (!text) return say(ctx, chatId, 'Такое на полку не поставить 🙂 Пришлите название, ссылку, скриншот или голосовое.');
+  if (text && !text.startsWith('/') || image) ack(ctx, msg);
+  // У видео со ссылкой в подписи ссылка точнее, чем кадр.
+  if (image && !(msg.video && URL_RE.test(text))) return onImage(ctx, chatId, user, image, text);
+
+  if (msg.venue?.title) return addVenue(ctx, chatId, user, msg.venue);
+  if (msg.location) return say(ctx, chatId, 'По точке на карте не пойму, что это за место. Пришлите его название или ссылку из Google Maps.');
+  if (!text || !text.startsWith('/') && !words(text).length && !URL_RE.test(text)) return say(ctx, chatId, 'Такое на полку не поставить 🙂 Пришлите название, ссылку, скриншот или голосовое.');
   if (text.startsWith('/')) return say(ctx, chatId, 'Не знаю такой команды. Всё главное есть в /menu, подсказки — в /help.');
 
-  const link = text.match(URL_RE);
-  if (link) {
-    const rest = text.replace(link[0], '').trim();
-    const yt = parseYouTubeUrl(link[0]);
-    if (yt) {
-      if (yt.isShort) return onYouTubeShort(ctx, chatId, user, yt, rest);
-      return addFromLink(ctx, chatId, user, link[0], rest);
-    }
-    if (CLIP_HOSTS.test(link[0])) return onClipLink(ctx, chatId, user, link[0], rest);
-    return addFromLink(ctx, chatId, user, link[0], rest);
+  const links = [...new Set((text.match(new RegExp(URL_RE, 'gi')) || []).map(tidyUrl))];
+  if (links.length) {
+    const rest = text.replace(new RegExp(URL_RE, 'gi'), '').replace(/^[\s,;]+|[\s,;]+$/g, '');
+    if (links.length > LINKS_MAX) await say(ctx, chatId, `Взял первые ${LINKS_MAX} ссылок, остальные пришлите отдельно.`);
+    // Несколько ссылок — несколько записей; у каждой свой ctx, чтобы заметки и превью не перемешались.
+    for (const url of links.slice(0, LINKS_MAX)) await onLink({ ...ctx }, chatId, user, url, rest);
+    return null;
   }
   // Текст-ссылка без адреса в самом тексте: добавляем по адресу, а не ищем по подписи.
-  if (hidden) {
-    const yt = parseYouTubeUrl(hidden);
-    if (yt?.isShort) return onYouTubeShort(ctx, chatId, user, yt, '');
-    if (!yt && CLIP_HOSTS.test(hidden)) return onClipLink(ctx, chatId, user, hidden, '');
-    return addFromLink(ctx, chatId, user, hidden, '');
-  }
+  if (hidden) return onLink(ctx, chatId, user, hidden, '');
 
   return onText(ctx, chatId, user, text);
 }
+
+const LINKS_MAX = 5;
+
+/** Знаки после ссылки в тексте («…/dune, и ещё») к адресу не относятся. Скобка остаётся, если открыта в самом адресе. */
+function tidyUrl(url) {
+  const clean = url.replace(/[.,;:!?»"'…]+$/, '');
+  return clean.endsWith(')') && !clean.includes('(') ? clean.replace(/\)+$/, '') : clean;
+}
+
+async function onLink(ctx, chatId, user, url, note) {
+  if (isMapsUrl(url)) {
+    const place = await itemFromMaps(url, note);
+    if (!place) return say(ctx, chatId, 'По этой ссылке не понял, что за место. Пришлите название и ссылку одним сообщением.');
+    return addFromLink(ctx, chatId, user, url, place.note || '', { preset: place });
+  }
+  const yt = parseYouTubeUrl(url);
+  if (yt?.isShort) return onYouTubeShort(ctx, chatId, user, yt, note);
+  if (!yt && CLIP_HOSTS.test(url)) return onClipLink(ctx, chatId, user, url, note);
+  return addFromLink(ctx, chatId, user, url, note);
+}
+
+/** «спасибо», «привет»: реакция или короткий ответ вместо поиска фильма с таким названием. */
+function answerTalk(ctx, msg, talk) {
+  if (talk === 'hello') return say(ctx, msg.chat.id, 'Привет! Пришлите название, ссылку или скриншот, и я поставлю это на полку. Всё остальное есть в /menu.');
+  return tg(ctx.env, 'setMessageReaction', {
+    chat_id: msg.chat.id, message_id: msg.message_id, reaction: [{ type: 'emoji', emoji: talk === 'thanks' ? '❤' : '👌' }],
+  });
+}
+
+/** Место, отправленное из Telegram через «Геопозиция»: название и адрес уже есть. */
+function addVenue(ctx, chatId, user, venue) {
+  const { latitude, longitude } = venue.location || {};
+  const where = [venue.title, venue.address].filter(Boolean).join(', ');
+  return addFromLink(ctx, chatId, user, null, '', {
+    preset: {
+      type: 'place', title: venue.title,
+      meta: { ...(venue.address ? { address: venue.address } : {}), maps_url: mapsSearchUrl(where || `${latitude},${longitude}`) },
+    },
+  });
+}
+
+const mapsSearchUrl = (where) => `https://www.google.com/maps/search/?api=1&query=${encodeURIComponent(where)}`;
 
 /** Обычный текст: действие с тем, что уже на полке, вопрос про полку, список или новое название. */
 async function onText(ctx, chatId, user, text) {
   // «Посмотрели Дюну, 8», «начали Тьму», «удали Барби».
   const action = parseAction(text);
-  if (action) return onAction(ctx, chatId, user, action, text);
+  if (action) {
+    const done = await onAction(ctx, chatId, user, action, text);
+    if (done !== NOT_AN_ACTION) return done;
+  }
 
   // «Что у нас из корейских сериалов?», «что Таня хотела почитать».
   const names = [...ctx.users.values()];
@@ -269,11 +353,29 @@ async function onText(ctx, chatId, user, text) {
     if (shown) return shown;
   }
 
-  // Несколько названий сразу.
-  const list = splitList(text);
-  if (list) return offerList(ctx, chatId, list.map((title) => ({ title, type: null })), { intro: 'Добавить на полку?' });
+  // «Добавь Дюну», «хочу посмотреть Дюну»: ищем само название.
+  const request = stripRequest(text);
+  const query = request?.text || text;
 
-  return searchAndOffer(ctx, chatId, user, text);
+  // «Что-нибудь лёгкое на вечер» — просьба выбрать, если только это не фильм «Что-то не так с Кевином».
+  const mood = query.match(/^(?:что|чего)(?:-|\s)?(?:нибудь|то)\s+(.+)$/iu);
+  if (mood && !await isKnownTitle(ctx.env, query)) {
+    const kind = { book: 'read', game: 'play' }[request?.type] || 'watch';
+    return onPickCommand(ctx, chatId, user, { kind, rest: mood[1].replace(/[?!.]+$/, '').trim() });
+  }
+
+  // Несколько названий сразу. «Карты, деньги, два ствола» — одно, поэтому список через запятую сначала сверяем с каталогом.
+  const list = parseList(query);
+  if (list && (list.sure || !await isWholeTitle(ctx, query))) {
+    return offerList(ctx, chatId, list.titles.map((title) => ({ title, type: list.type || request?.type || null })), { intro: 'Добавить на полку?' });
+  }
+
+  return searchAndOffer(ctx, chatId, user, query, { type: request?.type || null, inflected: Boolean(request) });
+}
+
+/** Весь текст — название записи с полки или из каталога. */
+async function isWholeTitle(ctx, text) {
+  return (await allItems(ctx.db)).some((it) => sameTitle(it, text)) || isKnownTitle(ctx.env, text);
 }
 
 /** Голосовое → текст (Whisper в Workers AI). */
@@ -329,46 +431,80 @@ async function addFromLink(ctx, chatId, user, url, note, { preset = null } = {})
 /**
  * Название или описание → варианты из TMDB, Google Books и Steam.
  * opts.skipShelf — не проверять, есть ли уже на полке; opts.status/rating — сразу отметить (из «посмотрели …»).
+ * opts.type — тип уже известен («хочу почитать …»); opts.asTitle — весь текст точно название, слов-подсказок в нём нет;
+ * opts.inflected — название стояло после глагола, скорее всего в винительном падеже («Дюну»).
  */
-async function searchAndOffer(ctx, chatId, user, rawText, { skipShelf = false, status = null, rating = null } = {}) {
+async function searchAndOffer(ctx, chatId, user, rawText, {
+  skipShelf = false, status = null, rating = null, type = null, asTitle = false, inflected = false,
+} = {}) {
   if (status) ctx.preset = { status, rating };
-  const live = EVENT_RE.test(rawText) ? 'event' : PLACE_RE.test(rawText) ? 'place' : null;
+  const live = type || asTitle ? null : liveKind(rawText);
   if (live) return liveSearchAndOffer(ctx, chatId, live, trimTo(rawText, 300));
 
   let query = rawText;
-  let forced = null;
-  const cinema = cinemaIntent(rawText);
-  if (cinema?.query) {
+  let forced = type;
+  const cinema = type || asTitle ? null : cinemaIntent(rawText);
+  if (cinema && !cinema.query) {
+    return say(ctx, chatId, 'На какой фильм идёте? Напишите, например: <i>в кино на Дюну</i> или <i>Дюна в Arc Cinema</i>. Найду фильм и спрошу сеанс.');
+  }
+  if (cinema) {
     query = cinema.query;
     forced = 'movie';
+    inflected = true;
     ctx.cinema = { venue: cinema.venue };
+  } else if (!type && !asTitle) ({ forced, query } = await readType(ctx.env, query));
+  if (!query) {
+    const pid = await savePending(ctx.db, chatId, { text: rawText, asTitle: true });
+    return say(ctx, chatId, 'А название?', { reply_markup: { inline_keyboard: [[button(`🔎 Это и есть название: «${trimTo(rawText, 30)}»`, `ns:${pid}`)]] } });
   }
-  if (!cinema) ({ forced, query } = splitType(query));
-  if (!query) return say(ctx, chatId, 'А название?');
   query = trimTo(query, 200);
   // Для угадывания и веб-поиска кинотеатр в тексте только мешает.
   if (cinema) rawText = `фильм ${query}`;
+  // «Там, где живут чудовища» похоже на описание, но это название: за Claude платить незачем.
+  const describes = looksLikeDescription(query) && !asTitle && !await isWholeTitle(ctx, query);
 
   // «Дюна 1984»: год ищем отдельно, иначе TMDB часто ничего не находит.
   const { title: bare, year } = splitYear(query);
 
   // Сначала полка: может, это уже лежит, и искать (и платить за Claude) не нужно.
-  if (!skipShelf && !looksLikeDescription(query)) {
-    const shown = await offerFromShelf(ctx, chatId, { title: bare, year, forced, rawText, status, rating });
+  const again = { text: rawText, status, rating, type, asTitle, inflected };
+  if (!skipShelf && !describes) {
+    const shown = await offerFromShelf(ctx, chatId, { title: bare, year, forced, again });
     if (shown) return shown;
   }
 
   // Описание словами: просим Claude понять, о чём речь (если он подключён).
   const canGuess = ctx.env.ANTHROPIC_API_KEY && !['game', 'video', 'purchase', 'other'].includes(forced);
-  if (canGuess && looksLikeDescription(query)) {
+  if (canGuess && describes) {
     const done = await guessFromText(ctx, chatId, rawText, forced);
     if (done) return done;
   }
 
   await tg(ctx.env, 'sendChatAction', { chat_id: chatId, action: 'typing' });
   let candidates = year ? await findCandidates(ctx.env, bare, forced, year) : [];
+  // «посмотрели Тьму»: точное «Тьма» важнее, чем всё, где встретилось слово «тьму».
+  const base = nominative(query);
+  if (!candidates.length && inflected && base) {
+    const found = await findCandidates(ctx.env, base, forced);
+    if (found.some((c) => normTitle(c.title) === normTitle(base))) [candidates, query] = [found, base];
+  }
   if (!candidates.length) candidates = await findCandidates(ctx.env, query, forced);
-  if (!candidates.length && canGuess && !looksLikeDescription(query)) {
+  if (!candidates.length && !inflected && base) {
+    candidates = await findCandidates(ctx.env, base, forced);
+    if (candidates.length) query = base;
+  }
+  // «Тьма сериал», «Дюна (книга)»: тип назвали в конце.
+  const tail = !candidates.length && !forced && !asTitle ? splitTailType(query) : null;
+  if (tail) {
+    const shown = skipShelf ? null : await offerFromShelf(ctx, chatId, { title: tail.query, year: null, forced: tail.forced, again });
+    if (shown) return shown;
+    candidates = await findCandidates(ctx.env, tail.query, tail.forced);
+    ({ forced, query } = tail);
+  }
+  // «Дюна, Барби»: такого названия нет, значит их два.
+  const pair = !candidates.length && !forced && !asTitle && !describes ? splitPair(query) : null;
+  if (pair) return offerList(ctx, chatId, pair.map((title) => ({ title, type: null })), { intro: 'Добавить на полку?' });
+  if (!candidates.length && canGuess && !describes) {
     const done = await guessFromText(ctx, chatId, rawText, forced);
     if (done) return done;
   }
@@ -398,14 +534,20 @@ function presetExtra(ctx) {
 }
 
 /** «Уже на полке»: записи, у которых совпадает название. Возвращает отправленное сообщение или null. */
-async function offerFromShelf(ctx, chatId, { title, year, forced, rawText, status, rating }) {
+async function offerFromShelf(ctx, chatId, { title, year, forced, again }) {
   let found = searchList(await allItems(ctx.db), title, { titleOnly: true }).filter((it) => titleContains(it, title));
   if (forced) found = found.filter((it) => it.type === forced || (forced === 'series' && it.type === 'anime'));
   if (year) found = found.filter((it) => !it.year || Math.abs(it.year - year) <= 1);
   if (!found.length) return null;
+  // Собрались в кино на то, что уже лежит на полке: сразу спросим сеанс.
+  if (ctx.cinema && found.length === 1) {
+    let [item] = found;
+    if (ctx.cinema.venue) item = await updateItem(ctx.db, item.id, { meta: JSON.stringify({ ...parseMeta(item.meta), venue: ctx.cinema.venue }) });
+    return askTicketDate(ctx, chatId, item);
+  }
   found = found.slice(0, 5);
-  const pid = await savePending(ctx.db, chatId, { find: title, text: rawText, status, rating });
-  const rows = found.map((it) => [button(trimTo(`${shortLine(it)} · ${statusLabel(it.type, it.status).toLowerCase()}`, 60), `op:${it.id}`)]);
+  const pid = await savePending(ctx.db, chatId, { find: title, ...again });
+  const rows = found.map((it) => [button(trimTo(`${shortLine(it)} · ${statusLabel(it.type, it.status).toLowerCase()}`, 60), `${ctx.cinema ? 'tk' : 'op'}:${it.id}`)]);
   rows.push([button('🔎 Это другое — искать новое', `ns:${pid}`)]);
   return say(ctx, chatId, found.length === 1 ? '📚 Это уже есть на полке:' : '📚 Похожее уже есть на полке:', {
     reply_markup: { inline_keyboard: rows },
@@ -474,6 +616,7 @@ async function liveSearchAndOffer(ctx, chatId, kind, query, { statusId = null, u
   const candidates = found.map((r) => ({ kind: 'live', type: kind, title: r.title, label: liveLabel(kind, r), data: r }));
 
   let intro;
+  const titlePid = url ? null : await savePending(ctx.db, chatId, { text: query, asTitle: true });
   if (res.error) intro = `Не получилось поискать, попробуйте ещё раз. Добавить «${short}» как есть?`;
   else if (!candidates.length) intro = `Ничего не нашёл по «${short}». Добавить как есть?`;
   else {
@@ -482,6 +625,7 @@ async function liveSearchAndOffer(ctx, chatId, kind, query, { statusId = null, u
   }
   return offerCandidates(ctx, chatId, {
     query: trimTo(query, 200), forced: kind, candidates, intro, url, editMessageId: statusId,
+    extraRows: titlePid ? [[button('🎬 Это название фильма или книги', `ns:${titlePid}`)]] : [],
   });
 }
 
@@ -640,7 +784,7 @@ async function productSearchFromPending(ctx, chatId, pending, msgId) {
 
 /** Показать варианты кнопками (или обновить сообщение editMessageId). */
 async function offerCandidates(ctx, chatId, {
-  query, forced, candidates, intro, url = null, editMessageId = null, web = null, noRaw = false, extra = null,
+  query, forced, candidates, intro, url = null, editMessageId = null, web = null, noRaw = false, extra = null, extraRows = [],
 }) {
   if (web && !ctx.env.ANTHROPIC_API_KEY) web = null;
   if (ctx.cinema) extra = { ...(extra || {}), cinema: ctx.cinema };
@@ -667,7 +811,7 @@ async function offerCandidates(ctx, chatId, {
   }
   const rawType = TYPES[extra?.clipFallback ? 'video' : forced] || TYPES.other;
   if (!noRaw) rows.push([button(`✍️ Добавить как есть (${rawType.one.toLowerCase()})`, `pk:${pid}:raw`)]);
-  rows.push([button('Отмена', `pk:${pid}:x`)]);
+  rows.push(...extraRows, [button('Отмена', `pk:${pid}:x`)]);
 
   const markup = { inline_keyboard: rows };
   if (editMessageId) {
@@ -824,19 +968,21 @@ async function recognizeAndOffer(ctx, chatId, user, {
 /** Догадки модели → поиск каждой в TMDB/Google Books → кнопки с вариантами. */
 async function offerGuess(ctx, chatId, seen, { statusId = null, url = null, web = null, fromWeb = false } = {}) {
   const top = seen.type === 'unknown' ? null : seen.type;
+  // Сначала подборка: на скрине могут быть и четыре ресторана, и пять товаров, а не только фильмы.
+  if (seen.is_list && seen.candidates?.length > 1) {
+    const entries = seen.candidates
+      .filter((c) => c.title)
+      .map((c) => ({
+        title: c.title, type: c.type === 'unknown' ? null : c.type, year: c.year || null,
+        original_title: c.original_title || null, author: c.author || null,
+        ...(c.price ? { price: c.price } : {}), ...(c.store ? { store: c.store } : {}),
+      }));
+    if (entries.length > 1) return offerList(ctx, chatId, entries, { intro: 'Похоже, тут подборка. Что добавить на полку?', editMessageId: statusId });
+  }
   if (top === 'event' || top === 'place') {
     return liveSearchAndOffer(ctx, chatId, top, [seen.title, seen.visible_text].filter(Boolean).join('. '), { statusId, url });
   }
   if (top === 'purchase') return offerPurchase(ctx, chatId, seen, { statusId, url });
-  if (seen.is_list && seen.candidates?.length > 1) {
-    const entries = seen.candidates
-      .filter((c) => c.title && !['event', 'place', 'purchase'].includes(c.type))
-      .map((c) => ({
-        title: c.title, type: c.type === 'unknown' ? null : c.type, year: c.year || null,
-        original_title: c.original_title || null, author: c.author || null,
-      }));
-    if (entries.length > 1) return offerList(ctx, chatId, entries, { intro: 'Похоже, тут подборка. Что добавить на полку?', editMessageId: statusId });
-  }
   const guesses = (seen.candidates?.length ? seen.candidates : [{ type: seen.type, title: seen.title, year: seen.year, author: seen.author }])
     .filter((g) => g.title && g.type !== 'event' && g.type !== 'place');
 
@@ -880,8 +1026,7 @@ function finishStatus(ctx, chatId, statusId, html) {
 }
 
 /** /list и /list книги: тот же список кнопками, что и в меню. */
-async function sendList(ctx, chatId, arg) {
-  const type = LIST_TYPES[arg] || (TYPES[arg] ? arg : 'all');
+async function sendList(ctx, chatId, type) {
   const { text, keyboard } = await listScreen(ctx, type, 0);
   return say(ctx, chatId, text, { reply_markup: keyboard });
 }
@@ -921,36 +1066,62 @@ async function answerFromShelf(ctx, chatId, text, { fallback = false } = {}) {
   const query = text.replace(/[?!.]+$/, '').trim();
   const shown = await showFound(ctx, chatId, { query, offerNew: fallback });
   if (shown || fallback) return shown;
-  return say(ctx, chatId, `На полке ничего не нашлось по «${esc(trimTo(query, 80))}».`);
+  const pid = await savePending(ctx.db, chatId, { text: query, asTitle: true });
+  return say(ctx, chatId, `На полке ничего не нашлось по «${esc(trimTo(query, 80))}».`, {
+    reply_markup: { inline_keyboard: [[button('🔎 Это название — искать, чтобы добавить', `ns:${pid}`)]] },
+  });
 }
 
 // ---------- действия словами ----------
 
 const ACTION_TYPES = {
   прочит: ['book'], прочл: ['book'], прочёл: ['book'], дочит: ['book'], читаю: ['book'], читаем: ['book'],
-  прошл: ['game'], прошёл: ['game'], прошел: ['game'], играю: ['game'], играем: ['game'],
+  прошл: ['game'], прошёл: ['game'], прошел: ['game'], доиграл: ['game'], играю: ['game'], играем: ['game'],
   купил: ['purchase'], сходил: ['event', 'place'], был: ['event', 'place'], побывал: ['event', 'place'],
   посмотр: ['movie', 'series', 'anime', 'video', 'event'], досмотр: ['movie', 'series', 'anime', 'video'],
-  смотр: ['movie', 'series', 'anime', 'video'], глянул: ['movie', 'series', 'anime', 'video'],
+  просмотр: ['movie', 'series', 'anime', 'video'], смотр: ['movie', 'series', 'anime', 'video'], глянул: ['movie', 'series', 'anime', 'video'],
 };
 
-/** «Посмотрели Дюну, 8»: найти запись на полке и отметить. */
+const NOT_AN_ACTION = Symbol('not an action');
+
+/** «Посмотрели Дюну, 8»: найти запись на полке и отметить. NOT_AN_ACTION — это всё-таки не действие, а обычный текст. */
 async function onAction(ctx, chatId, user, action, rawText) {
-  const verb = rawText.trim().split(/\s+/)[0].toLowerCase();
-  const types = Object.entries(ACTION_TYPES).find(([k]) => verb.startsWith(k))?.[1] || null;
-  let found = searchList(await allItems(ctx.db), action.title, { titleOnly: true }).filter((it) => titleContains(it, action.title));
-  if (types && found.some((it) => types.includes(it.type))) found = found.filter((it) => types.includes(it.type));
-  const exact = found.filter((it) => sameTitle(it, action.title));
-  if (exact.length === 1) found = exact;
+  const types = Object.entries(ACTION_TYPES).find(([k]) => action.verb.startsWith(k))?.[1] || null;
+  const items = await allItems(ctx.db);
+  const find = (title, type = null) => {
+    let list = searchList(items, title, { titleOnly: true }).filter((it) => titleContains(it, title));
+    const want = type ? [type, ...(type === 'series' || type === 'movie' ? ['anime'] : [])] : types;
+    if (want && list.some((it) => want.includes(it.type))) list = list.filter((it) => want.includes(it.type));
+    const exact = list.filter((it) => sameTitle(it, title));
+    return exact.length === 1 ? exact : list;
+  };
+  let found = find(action.title);
+  // «посмотрели фильм Дюна», «сходили в кино на Дюну»: слово перед названием только подсказывает тип.
+  const bare = found.length ? null : bareTitle(action.title);
+  if (bare) found = find(bare.query, bare.forced);
+  // «посмотрели Дюну и Барби»
+  if (!found.length && ['done', 'in_progress'].includes(action.action)) {
+    const parts = action.title.split(/\s*,\s*|\s+и\s+/iu).filter(Boolean).map((t) => find(t));
+    if (parts.length > 1 && parts.every((p) => p.length === 1)) return applyToMany(ctx, chatId, user, parts.map(([it]) => it), action);
+  }
 
   if (!found.length) {
+    if (action.soft) return NOT_AN_ACTION;
+    // «Убрать перископ», «Смотрю на тебя» — бывают и такие названия.
+    const maybeTitle = !action.rating && rawText.trim().toLowerCase().startsWith(action.verb) && types?.[0] !== 'purchase';
+    const isTitle = maybeTitle
+      ? [[button(trimTo(`🎬 Это название: «${rawText}»`, 60), `ns:${await savePending(ctx.db, chatId, { text: rawText, asTitle: true })}`)]]
+      : [];
     if (action.action === 'delete' || action.action === 'rate') {
-      return say(ctx, chatId, `Не нашёл «${esc(action.title)}» на полке. /find — поиск по полке.`);
+      return say(ctx, chatId, `Не нашёл «${esc(action.title)}» на полке. /find — поиск по полке.`, { reply_markup: { inline_keyboard: isTitle } });
     }
-    const pid = await savePending(ctx.db, chatId, { action });
-    const label = statusLabel(types?.[0] || 'movie', action.action);
-    return say(ctx, chatId, `На полке нет «${esc(action.title)}». Найти и добавить сразу как «${esc(label)}»?`, {
-      reply_markup: { inline_keyboard: [[button(`🔎 Найти и отметить «${label}»`, `ad:${pid}`)], [button('Отмена', 'dx:0')]] },
+    // Тип известен из слов: «купили …» — покупка, «прочитали …» — книга, «посмотрели фильм …» — фильм.
+    const type = bare?.forced || (types?.length === 1 ? types[0] : null);
+    const title = bare?.forced ? bare.query : action.title;
+    const pid = await savePending(ctx.db, chatId, { action: { ...action, title, type } });
+    const label = statusLabel(type || types?.[0] || 'movie', action.action);
+    return say(ctx, chatId, `На полке нет «${esc(title)}». Найти и добавить сразу как «${esc(label)}»?`, {
+      reply_markup: { inline_keyboard: [[button(`🔎 Найти и отметить «${label}»`, `ad:${pid}`)], ...isTitle, [button('Отмена', 'dx:0')]] },
     });
   }
   if (found.length > 1) {
@@ -962,6 +1133,31 @@ async function onAction(ctx, chatId, user, action, rawText) {
   return applyAction(ctx, chatId, user, found[0], action);
 }
 
+/** Одно действие сразу с несколькими записями: «посмотрели Дюну и Барби, 8». */
+async function applyToMany(ctx, chatId, user, items, action) {
+  const updated = [];
+  for (const it of items) {
+    let cur = it.status === action.action ? it : await changeItem(ctx.db, it, (x) => statusFields(x, action.action));
+    if (cur && action.rating) cur = await changeItem(ctx.db, cur, (x) => ratingFields(x, user.name, action.rating));
+    if (cur) updated.push(cur);
+  }
+  const lines = updated.map((it) => `✅ ${esc(it.title)} — ${statusLabel(it.type, it.status).toLowerCase()}`);
+  if (action.rating) lines.push('', `⭐ ${esc(user.name)}: ${action.rating}/10`);
+  return say(ctx, chatId, lines.join('\n'), { reply_markup: { inline_keyboard: itemRows(updated) } });
+}
+
+/** Оценка словами: записать и коротко подтвердить. */
+async function rateItem(ctx, chatId, user, item, rating) {
+  const updated = await changeItem(ctx.db, item, (x) => ratingFields(x, user.name, rating)) || item;
+  await clearRateQuestions(ctx.db, chatId);
+  return say(ctx, chatId, `⭐ ${esc(user.name)}: ${rating}/10 — «${esc(updated.title)}»`);
+}
+
+/** Показали кнопки 1–10: число, написанное в ответ обычным сообщением, тоже оценка. */
+async function expectRating(ctx, chatId, itemId, sent) {
+  await savePending(ctx.db, chatId, { rateFor: itemId, msgId: sent?.result?.message_id || null });
+}
+
 async function applyAction(ctx, chatId, user, item, action) {
   if (action.action === 'delete') {
     return say(ctx, chatId, `Удалить <b>${esc(shortLine(item))}</b> с полки?`, {
@@ -970,15 +1166,14 @@ async function applyAction(ctx, chatId, user, item, action) {
   }
   let updated = item;
   if (action.action === 'done' || action.action === 'in_progress') {
-    if (item.status !== action.action) updated = await updateItem(ctx.db, item.id, statusFields(item, action.action));
+    if (item.status !== action.action) updated = await changeItem(ctx.db, item, (x) => statusFields(x, action.action)) || item;
   }
-  if (action.rating) updated = await updateItem(ctx.db, item.id, ratingFields(updated, user.name, action.rating));
-  if (action.action === 'rate') {
-    return say(ctx, chatId, `⭐ ${esc(user.name)}: ${action.rating}/10 — «${esc(updated.title)}»`);
-  }
+  if (action.action === 'rate') return rateItem(ctx, chatId, user, item, action.rating);
+  if (action.rating) updated = await changeItem(ctx.db, updated, (x) => ratingFields(x, user.name, action.rating)) || updated;
   const ask = updated.status === 'done' && !action.rating;
   const header = `✅ Отметил: ${statusLabel(updated.type, updated.status).toLowerCase()}${action.rating ? ` · ⭐ ${action.rating}/10` : ''}`;
-  await sendCard(ctx, chatId, updated, ask ? { header: `${header}\n${rateHeader(updated)}`, mode: 'rate' } : { header });
+  const sent = await sendCard(ctx, chatId, updated, ask ? { header: `${header}\n${rateHeader(updated)}`, mode: 'rate' } : { header });
+  if (ask) await expectRating(ctx, chatId, updated.id, sent);
   if (updated.status === 'in_progress' && updated.type === 'event') return askTicketDate(ctx, chatId, updated);
   return null;
 }
@@ -991,38 +1186,72 @@ function rateHeader(item) {
 
 // ---------- несколько названий сразу ----------
 
+// Ресторан, концерт или товар в каталогах фильмов и книг искать незачем.
+const NO_CATALOG = new Set(['event', 'place', 'purchase', 'video', 'other']);
 const LIST_MAX = 8; // больше не успеть: у Cloudflare ограничено число запросов за один вызов
 
 /** Список названий → по лучшему варианту на каждое, с галочками. entries: [{ title, type, year, original_title, author }]. */
 async function offerList(ctx, chatId, entries, { intro = 'Что добавить?', editMessageId = null } = {}) {
   const list = entries.slice(0, LIST_MAX);
   const rest = entries.slice(LIST_MAX);
-  if (rest.length) intro += `\nВзял первые ${LIST_MAX}, остальные пришлите отдельно: ${rest.map((e) => esc(e.title)).join(', ')}.`;
+  if (rest.length) intro += `\nЭто первые ${LIST_MAX}, ещё ${rest.length} предложу следом.`;
   await tg(ctx.env, 'sendChatAction', { chat_id: chatId, action: 'typing' });
   const found = await Promise.all(list.map(async (e) => {
     const guess = { ...e, type: e.type || null, ...(e.year ? {} : splitYear(e.title)) };
-    const cand = await bestMatch(ctx.env, guess).catch(() => null);
+    const cand = NO_CATALOG.has(guess.type) ? null : await bestMatch(ctx.env, guess).catch(() => null);
     return { ...guess, cand, on: true };
   }));
-  const pid = await savePending(ctx.db, chatId, { list: found });
-  return renderList(ctx, chatId, pid, found, { intro, editMessageId });
+  // Что уже лежит на полке, отмечаем и второй раз не предлагаем. Две строки про одно и то же склеиваем.
+  const shelf = new Map((await allItems(ctx.db)).filter((it) => it.source).map((it) => [it.source, it]));
+  const rows = [];
+  for (const e of found) {
+    const key = e.cand ? sourceOf(e.cand) : normTitle(e.title);
+    if (rows.some((r) => r.key === key)) continue;
+    const have = e.cand ? shelf.get(key) : await findTwin(ctx.db, { ...e, type: e.type || 'other' });
+    rows.push({ ...e, key, ...(have ? { have: have.id, on: false } : {}) });
+  }
+  const pid = await savePending(ctx.db, chatId, { list: rows, ...(rest.length ? { rest } : {}) });
+  return renderList(ctx, chatId, pid, rows, { intro, editMessageId });
+}
+
+/** Запись «как есть» из строки списка: в каталогах её не нашлось. */
+function rawEntry(e) {
+  const type = e.type || 'other';
+  const meta = {
+    // unmatched: в каталоге пока нет, /cron поищет ещё раз позже.
+    ...(NO_CATALOG.has(type) ? {} : { unmatched: true }),
+    ...(e.author ? { author: e.author } : {}),
+    ...(type === 'place' ? { maps_url: mapsSearchUrl(e.title) } : {}),
+    ...(type === 'purchase' && e.store ? { site: e.store } : {}),
+  };
+  return {
+    type, title: e.title, original_title: e.original_title, year: e.year, meta,
+    ...(type === 'purchase' ? { price: e.price || null, url: storeSearchUrl(e.store, e.title) } : {}),
+  };
 }
 
 function listLabel(e) {
   const c = e.cand;
-  if (!c) return `✍️ ${e.title}${e.year ? ` (${e.year})` : ''}`;
+  if (!c) return `${NO_CATALOG.has(e.type) ? TYPES[e.type].icon : '✍️'} ${e.title}${e.year ? ` (${e.year})` : ''}`;
   const icon = (TYPES[c.type] || TYPES.other).icon;
   const sub = [c.year, c.author].filter(Boolean).join(', ');
   return `${icon} ${c.title}${sub ? ` (${sub})` : ''}`;
 }
 
+function listKeyboard(pid, list) {
+  return {
+    inline_keyboard: [
+      ...list.map((e, i) => [button(trimTo(`${e.on ? '✅' : e.have ? '📚 уже есть:' : '⬜'} ${listLabel(e)}`, 60), `ls:${pid}:${i}`)]),
+      [button(`➕ Добавить выбранное (${list.filter((e) => e.on).length})`, `ls:${pid}:go`)],
+      [button('Отмена', `ls:${pid}:x`)],
+    ],
+  };
+}
+
 async function renderList(ctx, chatId, pid, list, { intro = 'Что добавить?', editMessageId = null } = {}) {
-  const rows = list.map((e, i) => [button(trimTo(`${e.on ? '✅' : '⬜'} ${listLabel(e)}`, 60), `ls:${pid}:${i}`)]);
-  const n = list.filter((e) => e.on).length;
-  rows.push([button(`➕ Добавить выбранное (${n})`, `ls:${pid}:go`)]);
-  rows.push([button('Отмена', `ls:${pid}:x`)]);
-  const text = `${intro}\nНажмите на строку, чтобы убрать или вернуть. ✍️ — не нашёл в базах, добавлю как есть.`;
-  const markup = { inline_keyboard: rows };
+  const raw = list.some((e) => !e.cand && !NO_CATALOG.has(e.type));
+  const text = `${intro}\nНажмите на строку, чтобы убрать или вернуть.${raw ? ' ✍️ — не нашёл в базах, добавлю как есть.' : ''}`;
+  const markup = listKeyboard(pid, list);
   if (editMessageId) {
     const res = await tg(ctx.env, 'editMessageText', { chat_id: chatId, message_id: editMessageId, text, parse_mode: 'HTML', reply_markup: markup });
     if (res.ok) return res;
@@ -1032,58 +1261,56 @@ async function renderList(ctx, chatId, pid, list, { intro = 'Что добави
 
 async function onListChoice(ctx, message, pid, choice, user, answer) {
   const chatId = message.chat.id;
-  const pending = await loadPending(ctx.db, pid);
-  if (choice === 'x' || !pending?.list) {
+  if (choice !== 'go' && choice !== 'x') {
+    const list = await toggleListRow(ctx.db, pid, choice);
+    await answer(list ? undefined : 'Этот список уже не активен');
+    return list && tg(ctx.env, 'editMessageReplyMarkup', { chat_id: chatId, message_id: message.message_id, reply_markup: listKeyboard(pid, list) });
+  }
+  // Второй быстрый тап по «Добавить» не должен ни добавить всё ещё раз, ни стереть сообщение с результатом.
+  const { pending, taken } = await claimPending(ctx.db, pid);
+  if (taken) return answer('Уже добавляю…');
+  if (choice === 'x') {
     await answer();
     return tg(ctx.env, 'deleteMessage', { chat_id: chatId, message_id: message.message_id }).catch(() => null);
   }
-  const list = pending.list;
-  if (choice !== 'go') {
-    const i = Number(choice);
-    if (!list[i]) return answer();
-    list[i].on = !list[i].on;
-    await updatePending(ctx.db, pid, { list });
-    await answer();
-    return tg(ctx.env, 'editMessageReplyMarkup', {
-      chat_id: chatId, message_id: message.message_id,
-      reply_markup: {
-        inline_keyboard: [
-          ...list.map((e, j) => [button(trimTo(`${e.on ? '✅' : '⬜'} ${listLabel(e)}`, 60), `ls:${pid}:${j}`)]),
-          [button(`➕ Добавить выбранное (${list.filter((e) => e.on).length})`, `ls:${pid}:go`)],
-          [button('Отмена', `ls:${pid}:x`)],
-        ],
-      },
-    });
+  if (!pending?.list) return answer('Этот список устарел, пришлите его ещё раз');
+  if (!pending.list.some((e) => e.on)) {
+    await releasePending(ctx.db, pid);
+    return answer('Ничего не выбрано');
   }
   await answer('Добавляю…');
-  await deletePending(ctx.db, pid);
   await tg(ctx.env, 'editMessageText', { chat_id: chatId, message_id: message.message_id, text: '⏳ Добавляю…' });
   const added = [];
   const dupes = [];
-  for (const e of list.filter((x) => x.on)) {
-    const c = e.cand;
-    let data = await catalogDetails(ctx.env, c);
-    if (!data && c) data = candidateData(c);
-    if (data && e.type === 'anime') data.type = 'anime';
-    // unmatched: в каталоге пока нет, /cron поищет ещё раз позже.
-    if (!data) {
-      data = {
-        type: e.type || 'other', title: e.title, original_title: e.original_title, year: e.year,
-        meta: { unmatched: true, ...(e.author ? { author: e.author } : {}) },
-      };
+  const failed = [];
+  for (const e of pending.list.filter((x) => x.on)) {
+    try {
+      const c = e.cand;
+      let data = await catalogDetails(ctx.env, c);
+      if (!data && c) data = candidateData(c);
+      if (data && e.type === 'anime') data.type = 'anime';
+      const { item, duplicate } = await insertItem(ctx.db, data || rawEntry(e), user);
+      (duplicate ? dupes : added).push(item);
+      if (!duplicate && !item.poster_url) ctx.later.push(ensurePicture(ctx, item));
+    } catch (err) {
+      // Одна строка не должна оставить остальные висеть на «Добавляю…».
+      console.log(`list row failed: ${err && err.stack || err}`);
+      failed.push(e.title);
     }
-    const { item, duplicate } = await insertItem(ctx.db, data, user);
-    (duplicate ? dupes : added).push(item);
-    if (!duplicate && !item.poster_url) ctx.later.push(ensurePicture(ctx, item));
   }
   const lines = [];
   if (added.length) lines.push(`✅ <b>На полке ${added.length === 1 ? 'новая запись' : `новых записей: ${added.length}`}</b>`);
   if (dupes.length) lines.push(`Уже были: ${dupes.map((it) => esc(it.title)).join(', ')}`);
-  if (!lines.length) lines.push('Ничего не выбрано.');
+  if (failed.length) lines.push(`Не получилось добавить: ${failed.map(esc).join(', ')}. Пришлите ещё раз.`);
+  const rows = itemRows([...added, ...dupes]);
+  if (pending.rest?.length) {
+    const next = await savePending(ctx.db, chatId, { more: pending.rest });
+    rows.push([button(`➡️ Дальше по списку: ещё ${pending.rest.length}`, `lm:${next}`)]);
+  }
   await tg(ctx.env, 'editMessageText', {
-    chat_id: chatId, message_id: message.message_id, text: lines.join('\n'), parse_mode: 'HTML',
-    reply_markup: { inline_keyboard: itemRows([...added, ...dupes]) },
+    chat_id: chatId, message_id: message.message_id, text: lines.join('\n'), parse_mode: 'HTML', reply_markup: { inline_keyboard: rows },
   });
+  await deletePending(ctx.db, pid);
   if (added.length) notifyOthersList(ctx, chatId, user, added);
   return null;
 }
@@ -1186,7 +1413,7 @@ async function onInlineQuery(iq, ctx) {
       type: 'article',
       id: String(it.id),
       title: shortLine(it),
-      description: [statusLabel(it.type, it.status), Array.isArray(m.genres) ? m.genres.slice(0, 2).join(', ') : '', it.note].filter(Boolean).join(' · ').slice(0, 120),
+      description: trimTo([statusLabel(it.type, it.status), Array.isArray(m.genres) ? m.genres.slice(0, 2).join(', ') : '', it.note].filter(Boolean).join(' · '), 120),
       ...(thumb ? { thumbnail_url: thumb } : {}),
       input_message_content: {
         message_text: fitCardText(it, { limit: 4000 }), parse_mode: 'HTML', link_preview_options: { is_disabled: true },
@@ -1542,7 +1769,8 @@ async function askTicketDate(ctx, chatId, item) {
 
 async function saveTicket(ctx, chatId, item, { date, time, rest = '' }) {
   const isEvent = item.type === 'event';
-  const venue = isEvent ? undefined : venueName(rest) || undefined;
+  // «Дюна 25.07 19:30»: название фильма рядом с датой — не кинотеатр.
+  const venue = isEvent || titleContains(item, rest) ? undefined : venueName(rest) || undefined;
   const updated = await updateItem(ctx.db, item.id, ticketFields(item, { date, time, venue }));
   const meta = parseMeta(updated.meta);
   const what = [ticketLine(meta), !isEvent && meta.venue].filter(Boolean).join(', ');
@@ -1565,16 +1793,25 @@ async function onTicketChoice(ctx, message, pid, choice) {
 async function onReplyToCard(ctx, chatId, itemId, text, hidden = null, user = null) {
   const item = await getItem(ctx.db, itemId);
   if (!item) return say(ctx, chatId, 'Эта запись уже удалена.');
-  const rating = text.match(/^(\d{1,2})(?:\s*\/\s*10)?$/);
-  if (rating && Number(rating[1]) >= 1 && Number(rating[1]) <= 10) {
-    const name = user?.name || 'Кто-то';
-    const updated = await updateItem(ctx.db, itemId, ratingFields(item, name, Number(rating[1])));
-    return say(ctx, chatId, `⭐ ${esc(name)}: ${Number(rating[1])}/10 — «${esc(updated.title)}»`);
+  // «8», «9/10», «посмотрели, 8», «удали», «тоже хочу» — действие с этой карточкой, а не заметка.
+  const act = parseCardReply(text);
+  if (act?.action === 'want') {
+    const mine = (it) => wantersOf(it).includes(user.name);
+    const updated = mine(item) ? item : await changeItem(ctx.db, item, (x) => (mine(x) ? { meta: x.meta } : toggleWantFields(x, user.name)));
+    return say(ctx, chatId, `👍 Записал: ${esc(wantersOf(updated).join(' и '))} — «${esc(item.title)}»`);
   }
+  if (act) return applyAction(ctx, chatId, user, item, act);
+  // «25.12 19:30» ответом на фильм или событие — это билеты.
+  const when = ['event', 'movie', 'anime'].includes(item.type) && looksLikeDate(text) ? parseTicketDate(text, parseMeta(item.meta), dublinToday()) : null;
+  if (when) return saveTicket(ctx, chatId, item, when);
+  // Просто число: у книги — страница, у остального — промах мимо шкалы.
+  const number = text.match(/^(\d{1,4})(?:[.,]\d)?$/);
+  if (number && item.type === 'book' && Number(number[1]) > 10) text = `стр ${number[1]}`;
+  else if (number && Number(number[1]) < 1000) return say(ctx, chatId, 'Оценка — от 1 до 10. Если это заметка, добавьте пару слов.');
   // «s2e5», «2 сезон 5 серия», «стр 120», «45%» — где остановились.
   const progress = parseProgress(text);
   if (progress) {
-    const updated = await updateItem(ctx.db, itemId, progressFields(item, progress));
+    const updated = await changeItem(ctx.db, item, (x) => progressFields(x, progress)) || item;
     return say(ctx, chatId, `📍 Записал для «${esc(updated.title)}»: ${esc(progressText(parseMeta(updated.meta)))}`);
   }
   // «= Новое название», «год 2019» — исправить запись.
@@ -1594,7 +1831,25 @@ async function onReplyToCard(ctx, chatId, itemId, text, hidden = null, user = nu
     return say(ctx, chatId, `Заметка для «${esc(item.title)}» удалена.`);
   }
   const updated = await updateItem(ctx.db, itemId, { note: trimTo(text, 500) });
-  return say(ctx, chatId, `📝 Заметка сохранена для «${esc(updated.title)}»`);
+  // Заметка одна на двоих: чужую не стираем молча.
+  if (!item.note || item.note === updated.note) return say(ctx, chatId, `📝 Заметка сохранена для «${esc(updated.title)}»`);
+  const pid = await savePending(ctx.db, chatId, { note: { id: itemId, old: item.note, new: updated.note } });
+  return say(ctx, chatId, `📝 Новая заметка для «${esc(updated.title)}»\n\nПрежняя была: <i>${esc(trimTo(item.note, 300))}</i>`, {
+    reply_markup: { inline_keyboard: [[button('Оставить обе', `no:${pid}:both`), button('Вернуть прежнюю', `no:${pid}:old`)]] },
+  });
+}
+
+/** Кнопки под «Новая заметка»: вернуть прежнюю или оставить обе. */
+async function onNoteChoice(ctx, message, pid, choice, answer) {
+  const { note } = await loadPending(ctx.db, pid) || {};
+  const item = note && await getItem(ctx.db, note.id);
+  if (!item) return answer('Уже не получится');
+  const text = choice === 'both' ? trimTo(`${note.old}\n${note.new}`, 500) : note.old;
+  await updateItem(ctx.db, item.id, { note: text });
+  await answer(choice === 'both' ? 'Оставил обе' : 'Вернул прежнюю');
+  return tg(ctx.env, 'editMessageText', {
+    chat_id: message.chat.id, message_id: message.message_id, parse_mode: 'HTML', text: `📝 «${esc(item.title)}»: <i>${esc(text)}</i>`,
+  });
 }
 
 // ---------- своя ссылка «где смотреть» ----------
@@ -1729,7 +1984,7 @@ function swapToolsRow(ctx, message, item, confirm) {
 function itemIdFromMarkup(markup) {
   for (const row of markup?.inline_keyboard || []) {
     for (const b of row) {
-      const m = String(b.callback_data || '').match(/^(?:st|tm|mr|dl|ty|v|dy|tk|pi|rf|rv|wl|ra|rt):(\d+)/);
+      const m = String(b.callback_data || '').match(/^(?:st|tm|mr|dl|ty|v|dy|tk|pi|rf|rv|wl|ra|rt|sm|tw|pg):(\d+)/);
       if (m) return Number(m[1]);
     }
   }
@@ -1763,7 +2018,8 @@ async function onCallback(cq, ctx) {
     await answer('Ищу…');
     const pending = await loadPending(ctx.db, Number(a));
     if (!pending?.text) return say(ctx, message.chat.id, 'Этот выбор устарел, напишите название ещё раз.');
-    return searchAndOffer(ctx, message.chat.id, user, pending.text, { skipShelf: true, status: pending.status, rating: pending.rating });
+    const { text, status, rating, type, asTitle, inflected } = pending;
+    return searchAndOffer(ctx, message.chat.id, user, text, { skipShelf: !asTitle, status, rating, type, asTitle, inflected });
   }
   if (action === 'nt') {
     await answer();
@@ -1783,11 +2039,19 @@ async function onCallback(cq, ctx) {
     await tg(ctx.env, 'deleteMessage', { chat_id: message.chat.id, message_id: message.message_id }).catch(() => null);
     if (!pending?.action) return say(ctx, message.chat.id, 'Этот выбор устарел, напишите ещё раз.');
     const act = pending.action;
-    return searchAndOffer(ctx, message.chat.id, user, act.title, { skipShelf: true, status: act.action, rating: act.rating });
+    return searchAndOffer(ctx, message.chat.id, user, act.title, {
+      skipShelf: true, status: act.action, rating: act.rating, type: act.type, inflected: true,
+    });
   }
   if (action === 'ls') {
     return onListChoice(ctx, message, Number(a), b, user, answer);
   }
+  if (action === 'lm') {
+    const { pending, taken } = await claimPending(ctx.db, Number(a));
+    await answer(pending || taken ? undefined : 'Этот список устарел, пришлите его ещё раз');
+    return pending?.more ? offerList(ctx, message.chat.id, pending.more, { intro: 'Что ещё добавить?' }) : null;
+  }
+  if (action === 'no') return onNoteChoice(ctx, message, Number(a), b, answer);
   if (action === 'fd') {
     await answer();
     const pending = await loadPending(ctx.db, Number(a));
@@ -1818,13 +2082,15 @@ async function onCallback(cq, ctx) {
   if (action === 'un') {
     const item = await restoreItem(ctx.db, Number(a));
     await answer(item ? 'Вернул на полку' : 'Вернуть уже не получится');
-    return item ? editCard(ctx, message, item) : editButtons(ctx, message, { inline_keyboard: [] });
+    return item ? editCard(ctx, message, item) : null;
   }
 
   const id = Number(a);
   const item = await getItem(ctx.db, id);
   if (!item) {
     await answer('Запись уже удалена');
+    // Лишний тап по «Да, удалить»: под сообщением уже кнопка «Вернуть», её не трогаем.
+    if (action === 'dy' || action === 'dl') return null;
     return editButtons(ctx, message, { inline_keyboard: [] });
   }
 
@@ -1833,9 +2099,12 @@ async function onCallback(cq, ctx) {
       if (!STATUSES.includes(b)) return answer();
       if (item.status === b) return answer(`Уже «${statusLabel(item.type, b)}»`);
       await answer(statusLabel(item.type, b));
-      const updated = await updateItem(ctx.db, id, statusFields(item, b));
+      const updated = await changeItem(ctx.db, item, (x) => statusFields(x, b)) || item;
       // Посмотрели, прочитали, купили — спросим оценку тут же, на месте кнопок.
-      if (b === 'done') return editCard(ctx, message, updated, 'rate', rateHeader(updated));
+      if (b === 'done') {
+        await expectRating(ctx, message.chat.id, id, { result: message });
+        return editCard(ctx, message, updated, 'rate', rateHeader(updated));
+      }
       await editCard(ctx, message, updated);
       if (b === 'in_progress' && updated.type === 'event') return askTicketDate(ctx, message.chat.id, updated);
       return null;
@@ -1845,14 +2114,16 @@ async function onCallback(cq, ctx) {
       return askTicketDate(ctx, message.chat.id, item);
     case 'ra':
       await answer();
+      await expectRating(ctx, message.chat.id, id, { result: message });
       return editCard(ctx, message, item, 'rate', rateHeader(item));
     case 'rt': {
       // «c» — оценка в самой карточке; без него — отдельный вопрос из старых сообщений.
       if (c === 'c') {
         const n = Number(b);
         const rated = n >= 0 && n <= 10
-          ? await updateItem(ctx.db, id, ratingFields(item, user.name, n || null))
+          ? await changeItem(ctx.db, item, (x) => ratingFields(x, user.name, n || null)) || item
           : item;
+        await clearRateQuestions(ctx.db, message.chat.id);
         await answer(n ? `⭐ ${n}/10` : n === 0 ? 'Убрал оценку' : undefined);
         return editCard(ctx, message, rated);
       }
@@ -1862,7 +2133,7 @@ async function onCallback(cq, ctx) {
       }
       const n = Number(b);
       if (!(n >= 1 && n <= 10)) return answer();
-      const updated = await updateItem(ctx.db, id, ratingFields(item, user.name, n));
+      const updated = await changeItem(ctx.db, item, (x) => ratingFields(x, user.name, n)) || item;
       await answer(`⭐ ${n}/10`);
       return tg(ctx.env, 'editMessageText', {
         chat_id: message.chat.id, message_id: message.message_id, parse_mode: 'HTML',
@@ -1870,12 +2141,13 @@ async function onCallback(cq, ctx) {
       });
     }
     case 'pg': {
-      const updated = await updateItem(ctx.db, id, progressFields(item, { next: true }));
+      if (isLastEpisode(parseMeta(item.meta))) return answer('Это была последняя серия. Досмотрели — нажмите «Посмотрено»');
+      const updated = await changeItem(ctx.db, item, (x) => progressFields(x, { next: true })) || item;
       await answer(`📍 ${progressText(parseMeta(updated.meta))}`);
       return editCard(ctx, message, updated);
     }
     case 'tw': {
-      const updated = await updateItem(ctx.db, id, toggleWantFields(item, user.name));
+      const updated = await changeItem(ctx.db, item, (x) => toggleWantFields(x, user.name)) || item;
       const mine = wantersOf(updated).includes(user.name);
       await answer(mine ? '👍 Записал: вы тоже хотите' : 'Убрал отметку');
       return editCard(ctx, message, updated);
@@ -1943,17 +2215,28 @@ async function onCallback(cq, ctx) {
   }
 }
 
-async function pick(ctx, { chatId, pid, choice, message, user, auto = false }) {
+async function pick(ctx, args) {
+  const { chatId, pid, choice, message } = args;
   const removeChoices = () => message && tg(ctx.env, 'deleteMessage', { chat_id: chatId, message_id: message.message_id });
 
   if (choice === 'x') return removeChoices();
 
-  const pending = await loadPending(ctx.db, pid);
+  // Двойной тап: выбор уже в работе, второй раз не добавляем и не платим за поиск.
+  const { pending, taken } = await claimPending(ctx.db, pid);
+  if (taken) return null;
   if (!pending) {
     await removeChoices();
     return say(ctx, chatId, 'Этот выбор устарел, напишите название ещё раз.');
   }
+  try {
+    return await takeChoice(ctx, { ...args, pending, removeChoices });
+  } catch (err) {
+    await releasePending(ctx.db, pid).catch(() => null);
+    throw err;
+  }
+}
 
+async function takeChoice(ctx, { chatId, pid, choice, message, user, auto = false, pending, removeChoices }) {
   if (choice === 'web') return webSearchFromPending(ctx, chatId, pending, message, user);
 
   let data = null;
@@ -1972,6 +2255,7 @@ async function pick(ctx, { chatId, pid, choice, message, user, auto = false }) {
         source: extra.source || null,
         meta: extra.meta ? { ...extra.meta } : (extra.store ? { site: extra.store } : {}),
       };
+      if (data.type === 'place' && !data.meta.maps_url) data.meta.maps_url = mapsSearchUrl(data.title);
     }
     // Игры нет в Steam: оставим ссылку на поиск в Epic Games Store.
     if (data.type === 'game' && !data.url) {
@@ -2020,8 +2304,8 @@ async function pick(ctx, { chatId, pid, choice, message, user, auto = false }) {
     item = await ensurePicture(ctx, item, { fileId: pending.extra?.fileId, urls: imageUrls });
   }
 
-  if (pending.extra?.rating && who.name) item = await updateItem(ctx.db, item.id, ratingFields(item, who.name, pending.extra.rating));
-  if (duplicate && preset && item.status !== preset) item = await updateItem(ctx.db, item.id, statusFields(item, preset));
+  if (pending.extra?.rating && who.name) item = await changeItem(ctx.db, item, (x) => ratingFields(x, who.name, pending.extra.rating)) || item;
+  if (duplicate && preset && item.status !== preset) item = await changeItem(ctx.db, item, (x) => statusFields(x, preset)) || item;
 
   const replace = pending.extra?.replace;
   if (replace?.id && replace.id !== item.id) {
@@ -2039,7 +2323,8 @@ async function pick(ctx, { chatId, pid, choice, message, user, auto = false }) {
   const extraRows = auto && !duplicate && others ? [[button('↩️ Не то — другие варианты', `nt:${pid}:${item.id}`)]] : [];
   // «Посмотрели …» без оценки: спросим её сразу в карточке.
   const ask = preset === 'done' && !pending.extra?.rating;
-  await sendCard(ctx, chatId, item, { header: ask ? `${header}\n${rateHeader(item)}` : header, extraRows, mode: ask ? 'rate' : 'main' });
+  const sent = await sendCard(ctx, chatId, item, { header: ask ? `${header}\n${rateHeader(item)}` : header, extraRows, mode: ask ? 'rate' : 'main' });
+  if (ask) await expectRating(ctx, chatId, item.id, sent);
   if (!duplicate) notifyOthers(ctx, chatId, who, item);
   // Идём в кино: сразу спросим сеанс.
   if (cinema) return askTicketDate(ctx, chatId, item);

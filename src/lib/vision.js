@@ -23,7 +23,7 @@ const SCHEMA = {
   properties: {
     candidates: {
       type: 'array',
-      description: 'Most likely first, up to 5',
+      description: 'Most likely first, up to 5; for a list, every listed title in the order shown, up to 20',
       items: {
         type: 'object',
         properties: {
@@ -41,7 +41,7 @@ const SCHEMA = {
     },
     confidence: { type: 'number', description: 'From 0 to 1, for the first candidate' },
     visible_text: { type: 'string' },
-    is_list: { type: 'boolean', description: 'True if the image shows a list of several different titles (a top-10, a collection); then candidates are those titles' },
+    is_list: { type: 'boolean', description: 'True if the image shows a list of several different titles (a top-10, a collection), places, events or products; then candidates are all of them' },
   },
   required: ['candidates', 'confidence', 'visible_text', 'is_list'],
   additionalProperties: false,
@@ -55,7 +55,7 @@ const GUESS_FORMAT = `Reply with ONLY a JSON object, no prose:
  "visible_text":"short summary of the text visible in the image, or empty",
  "is_list":false}
 Put the most likely candidate first and add other plausible ones, up to 5 in total.
-If the image or message is a list of several DIFFERENT titles (a top-10, a collection, several posters), set "is_list" to true and put each listed title as its own candidate, in the order shown, up to 10.
+If the image or message is a list of several DIFFERENT titles (a top-10, a collection, several posters, restaurants, concerts or products), set "is_list" to true and put each listed title as its own candidate, in the order shown, up to 20.
 If the user names a type ("сериал", "фильм", "книга", "аниме"), every candidate must be of that type.
 Use type "event" for a live event (concert, theatre play, musical, stand-up, exhibition, festival): "title" is the performer or show name.
 Use type "place" for a restaurant, cafe, bar or other place to eat or drink: "title" is its name.
@@ -154,7 +154,7 @@ function normalize(result) {
     if (!c.title || seen.has(key)) return false;
     seen.add(key);
     return true;
-  }).slice(0, result.is_list ? 10 : 5);
+  }).slice(0, result.is_list ? 20 : 5);
   const top = candidates[0] || { type: 'unknown', title: '', year: null, author: null };
   return {
     price: top.price || null,
